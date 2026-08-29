@@ -2,6 +2,10 @@
 
 Everything you need to configure a **fresh Supabase project** from scratch.
 
+> **Authentication update:** this document creates the legacy base tables first.
+> After completing it, follow `AUTH_SETUP.md` and run `supabase_auth_migration.sql`.
+> That migration removes the permissive anonymous policies and makes recordings private.
+
 ---
 
 ## Step 1 — Create a Supabase project

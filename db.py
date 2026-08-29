@@ -1,6 +1,7 @@
 import os
 import time
 import logging
+from datetime import datetime, timezone
 from supabase import create_client, Client
 
 logger = logging.getLogger("db")
@@ -13,7 +14,7 @@ _ANALYTICS_COLUMNS = {
     "estimated_cost_usd", "call_date", "call_hour", "call_day_of_week",
 }
 _BASE_COLUMNS = {"phone_number", "duration_seconds", "transcript", "summary",
-                 "recording_url", "caller_name"}
+                 "recording_url", "caller_name", "organization_id"}
 
 # ─── Retry helper ─────────────────────────────────────────────────────────────
 _MAX_RETRIES = 3
@@ -34,18 +35,85 @@ def _is_schema_error(err_str: str) -> bool:
 
 # ─── Client ───────────────────────────────────────────────────────────────────
 
-def get_supabase() -> Client | None:
+def get_supabase(access_token: str | None = None) -> Client | None:
     url = os.environ.get("SUPABASE_URL", "")
-    key = os.environ.get("SUPABASE_KEY", "")
+    # User-scoped clients must use the low-privilege project key plus the
+    # user's JWT so Postgres RLS remains authoritative. Only background jobs
+    # without a user token may use the server secret/service-role key.
+    if access_token:
+        key = os.environ.get("SUPABASE_KEY", "")
+    else:
+        key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "") or os.environ.get("SUPABASE_KEY", "")
     if not url or not key:
         return None
     try:
-        return create_client(url, key)
+        client = create_client(url, key)
+        if access_token:
+            client.postgrest.auth(access_token)
+        return client
     except Exception as e:
         logger.error(f"Failed to init Supabase client: {e}")
         return None
 
 
+def get_user_organization(access_token: str) -> str | None:
+    """Return the authenticated user's workspace ID (one workspace per account)."""
+    supabase = get_supabase(access_token)
+    if not supabase:
+        return None
+    try:
+        result = (
+            supabase.table("organization_members")
+            .select("organization_id")
+            .limit(1)
+            .execute()
+        )
+        rows = result.data or []
+        return str(rows[0]["organization_id"]) if rows else None
+    except Exception as exc:
+        logger.error(f"Failed to resolve user workspace: {exc}")
+        return None
+
+
+def fetch_workspace_settings(
+    access_token: str | None = None,
+    organization_id: str | None = None,
+) -> dict:
+    """Load private settings through user RLS or service-role workspace lookup."""
+    supabase = get_supabase(access_token)
+    if not supabase:
+        return {}
+    try:
+        query = supabase.table("workspace_settings").select("settings")
+        if organization_id:
+            query = query.eq("organization_id", organization_id)
+        result = query.limit(1).execute()
+        rows = result.data or []
+        return dict(rows[0].get("settings") or {}) if rows else {}
+    except Exception as exc:
+        logger.error(f"Failed to load workspace settings: {exc}")
+        return {}
+
+
+def save_workspace_settings(access_token: str, settings: dict) -> bool:
+    """Merge settings into the current user's private workspace document."""
+    organization_id = get_user_organization(access_token)
+    supabase = get_supabase(access_token)
+    if not organization_id or not supabase:
+        return False
+    try:
+        current = fetch_workspace_settings(access_token=access_token)
+        current.update(settings)
+        result = (
+            supabase.table("workspace_settings")
+            .update({"settings": current, "updated_at": datetime.now(timezone.utc).isoformat()})
+            .eq("organization_id", organization_id)
+            .execute()
+        )
+        return bool(result.data)
+    except Exception as exc:
+        logger.error(f"Failed to save workspace settings: {exc}")
+        return False
 # ─── save_call_log ────────────────────────────────────────────────────────────
 
 def save_call_log(
@@ -62,6 +130,7 @@ def save_call_log(
     call_day_of_week: str | None = None,
     was_booked: bool = False,
     interrupt_count: int = 0,
+    organization_id: str | None = None,
 ) -> dict:
     """
     Insert a call log into Supabase.
@@ -73,7 +142,7 @@ def save_call_log(
     3. Retry up to 3× on transient SSL/network errors with exponential backoff.
     """
     url = os.environ.get("SUPABASE_URL", "")
-    key = os.environ.get("SUPABASE_KEY", "")
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "") or os.environ.get("SUPABASE_KEY", "")
     if not url or not key:
         logger.info(f"Supabase not configured. Local log → {phone} {duration}s")
         return {"success": False, "message": "Supabase not configured"}
@@ -92,6 +161,9 @@ def save_call_log(
         "was_booked":      was_booked,
         "interrupt_count": interrupt_count,
     }
+    resolved_organization_id = organization_id or os.environ.get("DEFAULT_ORGANIZATION_ID")
+    if resolved_organization_id:
+        full_data["organization_id"] = resolved_organization_id
     if recording_url:               full_data["recording_url"]      = recording_url
     if caller_name:                 full_data["caller_name"]         = caller_name
     if estimated_cost_usd is not None: full_data["estimated_cost_usd"] = estimated_cost_usd
@@ -139,8 +211,8 @@ def save_call_log(
 
 # ─── fetch_call_logs ──────────────────────────────────────────────────────────
 
-def fetch_call_logs(limit: int = 50) -> list:
-    supabase = get_supabase()
+def fetch_call_logs(limit: int = 50, access_token: str | None = None) -> list:
+    supabase = get_supabase(access_token)
     if not supabase:
         return []
     for attempt in range(_MAX_RETRIES):
@@ -164,8 +236,8 @@ def fetch_call_logs(limit: int = 50) -> list:
 
 # ─── fetch_bookings ───────────────────────────────────────────────────────────
 
-def fetch_bookings() -> list:
-    supabase = get_supabase()
+def fetch_bookings(access_token: str | None = None) -> list:
+    supabase = get_supabase(access_token)
     if not supabase:
         return []
     try:
@@ -185,9 +257,9 @@ def fetch_bookings() -> list:
 
 # ─── fetch_stats ──────────────────────────────────────────────────────────────
 
-def fetch_stats() -> dict:
+def fetch_stats(access_token: str | None = None) -> dict:
     _empty = {"total_calls": 0, "total_bookings": 0, "avg_duration": 0, "booking_rate": 0}
-    supabase = get_supabase()
+    supabase = get_supabase(access_token)
     if not supabase:
         return _empty
     try:

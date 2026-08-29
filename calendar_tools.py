@@ -2,23 +2,31 @@ import os
 import logging
 import requests
 import httpx
-from datetime import datetime
+import asyncio
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger("calendar-tools")
 
-CAL_BASE = "https://api.cal.com/v1"
+CAL_V2_BASE = "https://api.cal.com/v2"
+CAL_SLOTS_VERSION = "2024-09-04"
+CAL_BOOKINGS_VERSION = "2026-02-25"
 
 
-def get_cal_creds() -> dict:
+def get_cal_creds(api_key: str | None = None, event_id: int | str | None = None) -> dict:
     return {
-        "api_key":  os.environ.get("CAL_API_KEY", ""),
-        "event_id": int(os.environ.get("CAL_EVENT_TYPE_ID", "0") or "0"),
+        "api_key": api_key or os.environ.get("CAL_API_KEY", ""),
+        "event_id": int(event_id or os.environ.get("CAL_EVENT_TYPE_ID", "0") or "0"),
     }
 
 
 # ─── Cal.com: Get available slots ─────────────────────────────────────────────
 
-def get_available_slots(date_str: str) -> list:
+async def get_available_slots(
+    date_str: str,
+    api_key: str | None = None,
+    event_id: int | str | None = None,
+) -> list:
     """
     Fetch open slots for a given date from Cal.com OR Google Calendar,
     depending on which is configured.
@@ -29,34 +37,53 @@ def get_available_slots(date_str: str) -> list:
     gcal_creds = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "google_creds.json")
     if gcal_id and os.path.exists(gcal_creds):
         try:
-            return _get_slots_gcal(date_str, gcal_id, gcal_creds)
+            return await asyncio.to_thread(_get_slots_gcal, date_str, gcal_id, gcal_creds)
         except Exception as e:
             logger.warning(f"[GCAL] Falling back to Cal.com: {e}")
 
     # Default: Cal.com
-    return _get_slots_calcom(date_str)
+    return await _get_slots_calcom(date_str, api_key=api_key, event_id=event_id)
 
 
-def _get_slots_calcom(date_str: str) -> list:
-    creds = get_cal_creds()
+def _slot_label(value: str) -> str:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.strftime("%I:%M %p").lstrip("0")
+
+
+def _parse_cal_slots(data: dict, date_str: str) -> list:
+    slots = []
+    for slot in data.get(date_str, []):
+        start = slot.get("start") if isinstance(slot, dict) else slot
+        if start:
+            slots.append({"start_time": start, "label": _slot_label(start)})
+    return slots
+
+
+async def _get_slots_calcom(
+    date_str: str,
+    api_key: str | None = None,
+    event_id: int | str | None = None,
+) -> list:
+    creds = get_cal_creds(api_key, event_id)
+    if not creds["api_key"] or not creds["event_id"]:
+        raise RuntimeError("Cal.com is not configured")
     try:
-        resp = requests.get(
-            f"{CAL_BASE}/slots",
-            headers={"Content-Type": "application/json"},
-            params={
-                "apiKey":      creds["api_key"],
-                "eventTypeId": creds["event_id"],
-                "startTime":   f"{date_str}T00:00:00.000Z",
-                "endTime":     f"{date_str}T23:59:59.000Z",
-            },
-            timeout=8,
-        )
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"{CAL_V2_BASE}/slots",
+                headers={
+                    "Authorization": f"Bearer {creds['api_key']}",
+                    "cal-api-version": CAL_SLOTS_VERSION,
+                },
+                params={
+                    "eventTypeId": creds["event_id"],
+                    "start": date_str,
+                    "end": date_str,
+                    "timeZone": "Asia/Kolkata",
+                },
+            )
         resp.raise_for_status()
-        raw_slots = resp.json().get("data", {}).get("slots", {}).get(date_str, [])
-        slots = []
-        for s in raw_slots:
-            dt = datetime.fromisoformat(s["time"])
-            slots.append({"time": s["time"], "label": dt.strftime("%-I:%M %p")})
+        slots = _parse_cal_slots(resp.json().get("data", {}), date_str)
         logger.info(f"[CAL] {len(slots)} slots for {date_str}")
         return slots
     except Exception as e:
@@ -109,8 +136,8 @@ def _get_slots_gcal(date_str: str, calendar_id: str, creds_file: str) -> list:
         is_busy = any(bs <= slot < be for bs, be in busy_ranges)
         if not is_busy:
             free_slots.append({
-                "time":  slot.isoformat(),
-                "label": slot.strftime("%-I:%M %p"),
+                "start_time": slot.isoformat(),
+                "label": slot.strftime("%I:%M %p").lstrip("0"),
             })
         slot = slot_end
 
@@ -124,23 +151,29 @@ def create_booking(
     start_time: str,
     caller_name: str,
     caller_phone: str,
+    caller_email: str,
     notes: str = "",
 ) -> dict:
     """Synchronous wrapper — calls async_create_booking."""
     import asyncio
     try:
         return asyncio.get_event_loop().run_until_complete(
-            async_create_booking(start_time, caller_name, caller_phone, notes)
+            async_create_booking(start_time, caller_name, caller_phone, caller_email, notes)
         )
     except RuntimeError:
-        return asyncio.run(async_create_booking(start_time, caller_name, caller_phone, notes))
+        return asyncio.run(
+            async_create_booking(start_time, caller_name, caller_phone, caller_email, notes)
+        )
 
 
 async def async_create_booking(
     start_time: str,
     caller_name: str,
     caller_phone: str,
+    caller_email: str,
     notes: str = "",
+    api_key: str | None = None,
+    event_id: int | str | None = None,
 ) -> dict:
     """
     Book a slot — uses Google Calendar if configured, else Cal.com v2.
@@ -151,36 +184,63 @@ async def async_create_booking(
     gcal_creds = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "google_creds.json")
 
     if gcal_id and os.path.exists(gcal_creds):
-        return await _create_booking_gcal(start_time, caller_name, caller_phone, notes, gcal_id, gcal_creds)
+        return await _create_booking_gcal(
+            start_time, caller_name, caller_phone, caller_email, notes, gcal_id, gcal_creds
+        )
 
-    return await _create_booking_calcom(start_time, caller_name, caller_phone, notes)
+    return await _create_booking_calcom(
+        start_time,
+        caller_name,
+        caller_phone,
+        caller_email,
+        notes,
+        api_key=api_key,
+        event_id=event_id,
+    )
+
+
+def _to_utc_iso(start_time: str) -> str:
+    parsed = datetime.fromisoformat(start_time.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+    return parsed.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 async def _create_booking_calcom(
-    start_time: str, caller_name: str, caller_phone: str, notes: str
+    start_time: str,
+    caller_name: str,
+    caller_phone: str,
+    caller_email: str,
+    notes: str,
+    api_key: str | None = None,
+    event_id: int | str | None = None,
 ) -> dict:
-    creds = get_cal_creds()
+    creds = get_cal_creds(api_key, event_id)
+    if not creds["api_key"] or not creds["event_id"]:
+        return {"success": False, "booking_id": None, "message": "Calendar is not configured."}
     payload = {
         "eventTypeId": creds["event_id"],
-        "start": start_time,
+        "start": _to_utc_iso(start_time),
         "attendee": {
             "name":        caller_name,
-            "email":       f"{caller_phone.replace('+','').replace(' ','')}@voiceagent.placeholder",
+            "email":       caller_email,
             "phoneNumber": caller_phone,
             "timeZone":    "Asia/Kolkata",
             "language":    "en",
         },
-        "bookingFieldsResponses": {
-            "notes": notes or f"Booked via AI voice agent. Phone: {caller_phone}",
+        "metadata": {
+            "source": "RapidX AI voice agent",
+            "callerPhone": caller_phone,
+            "notes": notes[:500],
         },
     }
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             resp = await client.post(
-                "https://api.cal.com/v2/bookings",
+                f"{CAL_V2_BASE}/bookings",
                 headers={
                     "Authorization":  f"Bearer {creds['api_key']}",
-                    "cal-api-version": "2024-08-13",
+                    "cal-api-version": CAL_BOOKINGS_VERSION,
                     "Content-Type":   "application/json",
                 },
                 json=payload,
@@ -202,6 +262,7 @@ async def _create_booking_gcal(
     start_time: str,
     caller_name: str,
     caller_phone: str,
+    caller_email: str,
     notes: str,
     calendar_id: str,
     creds_file: str,
@@ -226,7 +287,7 @@ async def _create_booking_gcal(
             "description": f"Phone: {caller_phone}\nNotes: {notes}\nBooked via RapidX AI Voice Agent",
             "start":       {"dateTime": dt_start.isoformat(), "timeZone": "Asia/Kolkata"},
             "end":         {"dateTime": dt_end.isoformat(),   "timeZone": "Asia/Kolkata"},
-            "attendees":   [{"displayName": caller_name, "comment": caller_phone}],
+            "attendees":   [{"email": caller_email, "displayName": caller_name}],
         }
 
         created = service.events().insert(calendarId=calendar_id, body=event).execute()
@@ -245,8 +306,12 @@ def cancel_booking(booking_id: str, reason: str = "Cancelled by caller") -> dict
     creds = get_cal_creds()
     try:
         resp = requests.delete(
-            f"{CAL_BASE}/bookings/{booking_id}/cancel?apiKey={creds['api_key']}",
-            headers={"Content-Type": "application/json"},
+            f"{CAL_V2_BASE}/bookings/{booking_id}/cancel",
+            headers={
+                "Authorization": f"Bearer {creds['api_key']}",
+                "cal-api-version": "2024-08-13",
+                "Content-Type": "application/json",
+            },
             json={"reason": reason},
             timeout=8,
         )
