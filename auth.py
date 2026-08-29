@@ -26,6 +26,7 @@ REFRESH_COOKIE = "__Host-voice_refresh" if COOKIE_SECURE else "voice_refresh"
 CSRF_COOKIE = "voice_csrf"
 
 PUBLIC_PATHS = {
+    "/",
     "/landing",
     "/login",
     "/signup",
@@ -297,11 +298,11 @@ a{{color:var(--primary-soft);text-decoration:none;font-weight:650}} a:hover{{col
     )
 
 
-def login_page(next_path: str = "/") -> HTMLResponse:
+def login_page(next_path: str = "/dashboard") -> HTMLResponse:
     safe_next = (
         next_path
         if next_path.startswith("/") and not next_path.startswith("//") and "\\" not in next_path
-        else "/"
+        else "/dashboard"
     )
     safe_next_json = json.dumps(safe_next).replace("<", "\\u003c")
     body = """<h1>Welcome back</h1><p>Sign in to continue to your workspace.</p>
@@ -339,7 +340,7 @@ button.disabled=true;message.textContent='Creating account...';
 try{const response=await fetch('/auth/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({full_name:nameInput.value,email:emailInput.value,password:passwordInput.value})});
 const data=await response.json();if(!response.ok)throw new Error(data.error||'Account creation failed');
 if(data.status==='confirmation_required'){message.style.color='#86efac';message.textContent='Account created. Check your email to confirm it, then sign in.';button.disabled=false;return;}
-location.href='/';}catch(error){message.textContent=error.message;button.disabled=false;}};
+location.href='/dashboard';}catch(error){message.textContent=error.message;button.disabled=false;}};
 document.addEventListener('keydown',event=>{if(event.key==='Enter')button.click();});"""
     return _page("Create account", body, script)
 
@@ -363,7 +364,7 @@ const refresh=params.get('refresh_token')||query.get('refresh_token');
 const type=params.get('type')||query.get('type');
 if(!access||!refresh){message.textContent='The recovery link is invalid or expired.';}
 else{fetch('/auth/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({access_token:access,refresh_token:refresh})})
-.then(async r=>{if(!r.ok)throw new Error('Unable to verify session');location.replace(['recovery','invite'].includes(type)?'/reset-password':'/');})
+.then(async r=>{if(!r.ok)throw new Error('Unable to verify session');location.replace(['recovery','invite'].includes(type)?'/reset-password':'/dashboard');})
 .catch(e=>message.textContent=e.message);}"""
     return _page("Verify session", body, script)
 
@@ -377,7 +378,7 @@ function cookie(name){return document.cookie.split('; ').find(v=>v.startsWith(na
 const submitButton=document.getElementById('submit'),passwordInput=document.getElementById('password'),message=document.getElementById('message');
 submitButton.onclick=async()=>{if(passwordInput.value.length<12){message.textContent='Password must be at least 12 characters.';return;}
 const response=await fetch('/auth/reset-password',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':decodeURIComponent(cookie('voice_csrf'))},body:JSON.stringify({password:passwordInput.value})});
-const data=await response.json();if(!response.ok){message.textContent=data.error||'Update failed';return;}location.replace('/');};"""
+const data=await response.json();if(!response.ok){message.textContent=data.error||'Update failed';return;}location.replace('/dashboard');};"""
     return _page("New password", body, script)
 
 

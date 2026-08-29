@@ -67,7 +67,10 @@ class AuthenticationFlowTests(unittest.TestCase):
         assert_inline_script_syntax(self, signup.text)
         login = client.get("/login?next=/%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E")
         self.assertNotIn("</script><script>alert(1)</script>", login.text)
-        response = client.get("/", follow_redirects=False)
+        landing = client.get("/", follow_redirects=False)
+        self.assertEqual(landing.status_code, 200)
+        self.assertIn("RapidX AI", landing.text)
+        response = client.get("/dashboard", follow_redirects=False)
         self.assertEqual(response.status_code, 303)
         self.assertTrue(response.headers["location"].startswith("/login"))
 
@@ -119,7 +122,7 @@ class AuthenticationFlowTests(unittest.TestCase):
             share = response.json()["url"].split("share=", 1)[1]
             self.assertEqual(auth.verify_demo_share(share)["org"], "organization-1")
 
-            dashboard = client.get("/")
+            dashboard = client.get("/dashboard")
             self.assertEqual(dashboard.status_code, 200)
             self.assertIn("csrfHeaders", dashboard.text)
             self.assertNotIn("Outbound Calls", dashboard.text)

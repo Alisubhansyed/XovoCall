@@ -86,6 +86,7 @@ def write_config(data, access_token: str) -> bool:
 
 # ── API Endpoints ──────────────────────────────────────────────────────────────
 
+@app.get("/", response_class=HTMLResponse)
 @app.get("/landing", response_class=HTMLResponse)
 async def get_landing_page():
     return HTMLResponse(content=LANDING_PAGE_HTML, headers={"Cache-Control": "public, max-age=300"})
@@ -93,7 +94,7 @@ async def get_landing_page():
 
 @app.get("/login", response_class=HTMLResponse)
 async def get_login(request: Request):
-    return auth.login_page(request.query_params.get("next", "/"))
+    return auth.login_page(request.query_params.get("next", "/dashboard"))
 
 
 @app.get("/signup", response_class=HTMLResponse)
@@ -384,7 +385,7 @@ _LANDING_PAGE_HTML_V1 = """<!DOCTYPE html>
 <body>
   <div class="site-bg"></div><div class="glow"></div>
   <header class="nav-shell"><div class="container"><nav class="nav" aria-label="Primary navigation">
-    <a class="brand" href="/landing"><span class="brand-mark">RX</span><span>RapidX AI</span></a>
+    <a class="brand" href="/"><span class="brand-mark">RX</span><span>RapidX AI</span></a>
     <div class="nav-links"><a href="#platform">Platform</a><a href="#capabilities">Capabilities</a><a href="#how-it-works">How it works</a></div>
     <div class="nav-actions"><a class="btn btn-quiet" href="/login">Sign in</a><a class="btn btn-primary" href="/signup">Start building <svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a></div>
   </nav></div></header>
@@ -433,7 +434,7 @@ _LANDING_PAGE_HTML_V1 = """<!DOCTYPE html>
 
     <section class="cta"><div class="container"><div class="cta-box reveal"><h2>Your next customer is already calling.</h2><p>Give every conversation the speed, consistency, and attention it deserves with RapidX AI.</p><div class="hero-actions"><a class="btn btn-primary" href="/signup">Create your voice agent <svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a><a class="btn btn-secondary" href="/login">Sign in to dashboard</a></div></div></div></section>
   </main>
-  <footer><div class="container"><div class="footer-row"><a class="brand" href="/landing"><span class="brand-mark">RX</span><span>RapidX AI</span></a><span>Intelligent conversations, measurable outcomes.</span><div class="footer-links"><a href="/login">Sign in</a><a href="/signup">Get started</a></div></div></div></footer>
+  <footer><div class="container"><div class="footer-row"><a class="brand" href="/"><span class="brand-mark">RX</span><span>RapidX AI</span></a><span>Intelligent conversations, measurable outcomes.</span><div class="footer-links"><a href="/login">Sign in</a><a href="/signup">Get started</a></div></div></div></footer>
   <script>
     const observer=new IntersectionObserver(entries=>entries.forEach(entry=>{if(entry.isIntersecting){entry.target.classList.add('visible');observer.unobserve(entry.target)}}),{threshold:.12});
     document.querySelectorAll('.reveal').forEach(element=>observer.observe(element));
@@ -475,7 +476,7 @@ LANDING_PAGE_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <div class="grid-bg"></div><div class="ambient"></div>
-  <header><div class="wrap nav"><a class="brand" href="/landing"><span class="mark">RX</span><span>RapidX AI</span></a><nav class="nav-links" aria-label="Main navigation"><a href="#speed">Performance</a><a href="#compose">Platform</a><a href="#control">Control</a><a href="#languages">Languages</a></nav><div class="nav-actions"><a class="button ghost" href="/login">Log in</a><a class="button primary" href="/signup">Get started <svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a></div></div></header>
+  <header><div class="wrap nav"><a class="brand" href="/"><span class="mark">RX</span><span>RapidX AI</span></a><nav class="nav-links" aria-label="Main navigation"><a href="#speed">Performance</a><a href="#compose">Platform</a><a href="#control">Control</a><a href="#languages">Languages</a></nav><div class="nav-actions"><a class="button ghost" href="/login">Log in</a><a class="button primary" href="/signup">Get started <svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a></div></div></header>
 
   <main>
     <section class="hero"><div class="wrap"><div class="hero-grid"><div class="hero-copy"><div><div class="mode"><span class="active">Human</span><span>Machine</span></div><h1>Infrastructure for <em>conversations that convert.</em></h1><p class="hero-lede">One operating layer for multilingual voice agents. Answer every call, qualify every lead, and turn customer intent into booked outcomes—in real time.</p><div class="hero-actions"><a class="button primary" href="/signup">Build your agent <svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a><a class="button" href="#compose">Explore the stack</a></div></div><div class="hero-meta"><div><label>Conversation</label><strong>Streaming, low-latency</strong></div><div><label>Coverage</label><strong>10+ language modes</strong></div><div><label>Outcome</label><strong>Calls → qualified bookings</strong></div></div></div>
@@ -496,7 +497,7 @@ LANDING_PAGE_HTML = """<!DOCTYPE html>
     <section class="final"><div class="wrap final-grid"><aside class="final-rail">05 — Build</aside><div class="final-main reveal"><h2>Your next customer is already calling.</h2><p>Give every conversation the speed, consistency, and attention it deserves. Configure your agent, test it in the browser, and start turning calls into measurable outcomes.</p><div class="hero-actions"><a class="button primary" href="/signup">Build your first agent <svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a><a class="button" href="/login">Open dashboard</a></div></div></div></section>
   </main>
 
-  <footer><div class="wrap footer-grid"><div class="footer-brand"><a class="brand" href="/landing"><span class="mark">RX</span><span>RapidX AI</span></a></div><div class="footer-main"><span>Realtime voice agents for measurable business outcomes.</span><div class="footer-links"><a href="#speed">Performance</a><a href="#compose">Platform</a><a href="/login">Log in</a><a href="/signup">Get started</a></div><span>© 2026 RapidX AI</span></div></div></footer>
+  <footer><div class="wrap footer-grid"><div class="footer-brand"><a class="brand" href="/"><span class="mark">RX</span><span>RapidX AI</span></a></div><div class="footer-main"><span>Realtime voice agents for measurable business outcomes.</span><div class="footer-links"><a href="#speed">Performance</a><a href="#compose">Platform</a><a href="/login">Log in</a><a href="/signup">Get started</a></div><span>© 2026 RapidX AI</span></div></div></footer>
   <script>
     const revealObserver=new IntersectionObserver(entries=>entries.forEach(entry=>{if(entry.isIntersecting){entry.target.classList.add('show');revealObserver.unobserve(entry.target)}}),{threshold:.12});
     document.querySelectorAll('.reveal').forEach(element=>revealObserver.observe(element));
@@ -803,7 +804,7 @@ def health_check():
         "service": "rapidx-ai-voice-agent",
     }
 
-@app.get("/", response_class=HTMLResponse)
+@app.get("/dashboard", response_class=HTMLResponse)
 async def get_dashboard(request: Request):
     raw_config = read_config(access_token=request.state.access_token)
     config = {
