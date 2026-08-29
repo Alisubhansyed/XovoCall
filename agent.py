@@ -6,10 +6,16 @@ import pytz
 import re
 import asyncio
 import time
+import signal
 from collections import defaultdict
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from typing import Annotated
+
+# watchfiles 1.1.1 uses SIGKILL when restarting a dev child process, but
+# Windows only exposes SIGTERM. Alias it before LiveKit imports the watcher.
+if os.name == "nt" and not hasattr(signal, "SIGKILL"):
+    signal.SIGKILL = signal.SIGTERM
 
 # Fix for macOS SSL certificate verification
 os.environ["SSL_CERT_FILE"] = certifi.where()
@@ -35,17 +41,18 @@ load_dotenv()
 logger = logging.getLogger("outbound-agent")
 logging.basicConfig(level=logging.INFO)
 
-from livekit import api
+from livekit import api, rtc
 from livekit.agents import (
     Agent,
     AgentSession,
     JobContext,
-    RoomInputOptions,
     WorkerOptions,
     cli,
     llm,
+    room_io,
 )
 from livekit.plugins import openai, sarvam, silero
+import db
 
 CONFIG_FILE = "config.json"
 
@@ -115,19 +122,16 @@ def count_tokens(text: str) -> int:
 def get_ist_time_context() -> str:
     ist = pytz.timezone("Asia/Kolkata")
     now = datetime.now(ist)
-    today_str = now.strftime("%A, %B %d, %Y")
-    time_str  = now.strftime("%I:%M %p")
-    days_lines = []
+    date_entries = []
     for i in range(7):
         day   = now + timedelta(days=i)
-        label = "Today" if i == 0 else ("Tomorrow" if i == 1 else day.strftime("%A"))
-        days_lines.append(f"  {label}: {day.strftime('%A %d %B %Y')} → ISO {day.strftime('%Y-%m-%d')}")
-    days_block = "\n".join(days_lines)
+        label = "today" if i == 0 else ("tomorrow" if i == 1 else day.strftime("%A").lower())
+        date_entries.append(f"{label}={day.strftime('%Y-%m-%d')}")
     return (
-        f"\n\n[SYSTEM CONTEXT]\n"
-        f"Current date & time: {today_str} at {time_str} IST\n"
-        f"Resolve ALL relative day references using this table:\n{days_block}\n"
-        f"Always use ISO dates when calling save_booking_intent. Appointments in IST (+05:30).]"
+        f"\n\n[TIME]\nIST now: {now.strftime('%Y-%m-%d %H:%M')}. "
+        f"Dates: {', '.join(date_entries)}. "
+        "Resolve relative dates from this map; pass ISO dates to "
+        "save_booking_intent. Appointment timezone: IST (+05:30)."
     )
 
 
@@ -155,9 +159,6 @@ def get_language_instruction(lang_preset: str) -> str:
 from calendar_tools import get_available_slots, create_booking, cancel_booking
 from notify import (
     notify_booking_confirmed,
-    notify_booking_cancelled,
-    notify_call_no_booking,
-    notify_agent_error,
 )
 
 
@@ -172,7 +173,7 @@ class AgentTools(llm.ToolContext):
         self.caller_phone        = caller_phone
         self.caller_name         = caller_name
         self.booking_intent: dict | None = None
-        self.sip_domain          = os.getenv("VOBIZ_SIP_DOMAIN")
+        self.sip_domain          = os.getenv("TELNYX_SIP_DOMAIN", "sip.telnyx.com")
         self.ctx_api             = None
         self.room_name           = None
         self._sip_identity       = None
@@ -318,9 +319,12 @@ class OutboundAssistant(Agent):
                 "Hmm, may I ask what kind of business you run?"
             )
         )
-        await self.session.generate_reply(
-            instructions=f"Say exactly this phrase: '{greeting}'"
-        )
+        logger.info("[TEST-AUDIO] Starting deterministic greeting")
+        speech = self.session.say(greeting, allow_interruptions=False)
+        logger.info("[TEST-AUDIO] TTS requested")
+        await speech
+        logger.info("[TEST-AUDIO] TTS generated and played")
+        logger.info("[TEST-AUDIO] Audio publication finished")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -340,6 +344,7 @@ async def entrypoint(ctx: JobContext):
     phone_number = None
     caller_name  = ""
     caller_phone = "unknown"
+    is_demo      = False
 
     # Try metadata first (outbound dispatch)
     metadata = ctx.job.metadata or ""
@@ -347,6 +352,7 @@ async def entrypoint(ctx: JobContext):
         try:
             meta = json.loads(metadata)
             phone_number = meta.get("phone_number")
+            is_demo = bool(meta.get("is_demo", False))
         except Exception:
             pass
 
@@ -368,7 +374,7 @@ async def entrypoint(ctx: JobContext):
     caller_phone = phone_number or "unknown"
 
     # ── Rate limiting (#37) ───────────────────────────────────────────────
-    if is_rate_limited(caller_phone):
+    if not is_demo and is_rate_limited(caller_phone):
         logger.warning(f"[RATE-LIMIT] Blocked {caller_phone} — too many calls in 1h")
         return
 
@@ -386,14 +392,47 @@ async def entrypoint(ctx: JobContext):
 
     # Override OS env vars from UI config
     for key in ["LIVEKIT_URL","LIVEKIT_API_KEY","LIVEKIT_API_SECRET","OPENAI_API_KEY",
-                "SARVAM_API_KEY","CAL_API_KEY","TELEGRAM_BOT_TOKEN","SUPABASE_URL","SUPABASE_KEY"]:
+                "SARVAM_API_KEY","CAL_API_KEY","SUPABASE_URL","SUPABASE_KEY"]:
         val = live_config.get(key.lower(), "")
-        if val:
+        if val and not (key in {"SUPABASE_URL", "SUPABASE_KEY"} and os.environ.get(key)):
             os.environ[key] = val
+
+    # Outbound dispatches carry the destination in job metadata. Dial through
+    # the stored LiveKit/Telnyx trunk and wait for an answer before starting
+    # the agent session, so the callee does not miss the greeting.
+    if phone_number and not is_demo:
+        trunk_id = os.getenv("SIP_TRUNK_ID") or live_config.get("sip_trunk_id")
+        if not trunk_id:
+            logger.error("[SIP] SIP_TRUNK_ID is required for outbound calls")
+            ctx.shutdown()
+            return
+
+        sip_identity = f"sip_{phone_number.replace('+', '')}"
+        try:
+            await ctx.api.sip.create_sip_participant(
+                api.CreateSIPParticipantRequest(
+                    room_name=ctx.room.name,
+                    sip_trunk_id=trunk_id,
+                    sip_call_to=phone_number,
+                    participant_identity=sip_identity,
+                    participant_name="Outbound callee",
+                    wait_until_answered=True,
+                )
+            )
+            await ctx.wait_for_participant(identity=sip_identity)
+            logger.info(f"[SIP] Telnyx call answered: {phone_number}")
+        except api.SipCallError as e:
+            logger.error(f"[SIP] Call failed: {e.sip_status_code} {e.sip_status}")
+            ctx.shutdown()
+            return
+        except Exception as e:
+            logger.error(f"[SIP] Failed to dial {phone_number}: {e}")
+            ctx.shutdown()
+            return
 
     # ── Caller memory (#15) ───────────────────────────────────────────────
     async def get_caller_history(phone: str) -> str:
-        if phone == "unknown":
+        if phone in ("unknown", "demo"):
             return ""
         try:
             sb = db.get_supabase()
@@ -421,6 +460,7 @@ async def entrypoint(ctx: JobContext):
     # ── Instantiate tools ─────────────────────────────────────────────────
     agent_tools = AgentTools(caller_phone=caller_phone, caller_name=caller_name)
     agent_tools._sip_identity = (
+        None if is_demo else
         f"sip_{caller_phone.replace('+','')}" if phone_number else "inbound_caller"
     )
     agent_tools.ctx_api   = ctx.api
@@ -462,15 +502,17 @@ async def entrypoint(ctx: JobContext):
             agent_stt = sarvam.STT(
                 language=stt_language,
                 model="saaras:v3",
-                mode="translate",
+                mode="transcribe",
+                high_vad_sensitivity=True,
                 flush_signal=True,
                 sample_rate=16000,
             )
     else:
         agent_stt = sarvam.STT(
-            language=stt_language,      # "unknown" = auto-detect (#20)
+            language=stt_language,
             model="saaras:v3",
-            mode="translate",
+            mode="transcribe",
+            high_vad_sensitivity=True,
             flush_signal=True,
             sample_rate=16000,          # force 16kHz (#1)
         )
@@ -528,12 +570,42 @@ async def entrypoint(ctx: JobContext):
         _noise_cancel = None
         logger.info("[AUDIO] BVC not available — running without noise cancellation")
 
-    room_input = RoomInputOptions(close_on_disconnect=False)
+    audio_input: room_io.AudioInputOptions | bool = True
     if _noise_cancel:
         try:
-            room_input = RoomInputOptions(close_on_disconnect=False, noise_cancellation=_noise_cancel)
+            audio_input = room_io.AudioInputOptions(noise_cancellation=_noise_cancel)
         except Exception:
-            room_input = RoomInputOptions(close_on_disconnect=False)
+            audio_input = True
+
+    room_options_kwargs = {
+        "audio_input": audio_input,
+        "audio_output": room_io.AudioOutputOptions(track_name="roomio_audio"),
+        "close_on_disconnect": False,
+    }
+    if is_demo:
+        room_options_kwargs["participant_identity"] = "demo-user"
+    elif phone_number:
+        room_options_kwargs["participant_identity"] = f"sip_{phone_number.replace('+', '')}"
+    room_options = room_io.RoomOptions(**room_options_kwargs)
+    logger.info("[OUTPUT] Agent audio output enabled — track=roomio_audio sample_rate=24000")
+
+    @ctx.room.on("local_track_published")
+    def _on_agent_track_published(publication, track):
+        if publication.kind == rtc.TrackKind.KIND_AUDIO:
+            logger.info(
+                "[OUTPUT] Agent audio track published — "
+                f"name={publication.name} kind=audio sid={publication.sid} "
+                f"muted={publication.muted}"
+            )
+
+    @ctx.room.on("local_track_subscribed")
+    def _on_agent_track_subscribed(track):
+        if track.kind == rtc.TrackKind.KIND_AUDIO:
+            subscribers = ",".join(ctx.room.remote_participants.keys()) or "unknown"
+            logger.info(
+                "[OUTPUT] Agent audio track subscribed — "
+                f"name={track.name} kind=audio sid={track.sid} subscribers={subscribers}"
+            )
 
     session = AgentSession(
         stt=agent_stt,
@@ -544,14 +616,19 @@ async def entrypoint(ctx: JobContext):
         allow_interruptions=True,
     )
 
-    await session.start(room=ctx.room, agent=agent, room_input_options=room_input)
-
     # ── TTS pre-warm (#12) ────────────────────────────────────────────────
     try:
-        await session.tts.prewarm()
-        logger.info("[TTS] Pre-warmed successfully")
+        import inspect
+        prewarm = getattr(agent_tts, "prewarm", None)
+        if prewarm:
+            result = prewarm()
+            if inspect.isawaitable(result):
+                await result
+            logger.info("[TTS] Pre-warmed successfully")
     except Exception as e:
         logger.debug(f"[TTS] Pre-warm skipped: {e}")
+
+    await session.start(room=ctx.room, agent=agent, room_options=room_options)
 
     logger.info("[AGENT] Session live — waiting for caller audio.")
     call_start_time = datetime.now()
@@ -624,11 +701,13 @@ async def entrypoint(ctx: JobContext):
     def _agent_speech_started(ev):
         global agent_is_speaking
         agent_is_speaking = True
+        logger.info("[OUTPUT] Agent speech playback started")
 
     @session.on("agent_speech_finished")
     def _agent_speech_finished(ev):
         global agent_is_speaking
         agent_is_speaking = False
+        logger.info("[OUTPUT] Agent speech playback finished")
 
     # Interrupt logging (#30)
     @session.on("agent_speech_interrupted")
@@ -714,15 +793,6 @@ async def entrypoint(ctx: JobContext):
                 booking_status_msg = f"Booking Confirmed: {result.get('booking_id')}"
             else:
                 booking_status_msg = f"Booking Failed: {result.get('message')}"
-        else:
-            notify_call_no_booking(
-                caller_name=agent_tools.caller_name,
-                caller_phone=agent_tools.caller_phone,
-                call_summary="Caller did not schedule during this call.",
-                tts_voice=tts_voice,
-                duration_seconds=duration,
-            )
-
         # Build transcript
         transcript_text = ""
         try:

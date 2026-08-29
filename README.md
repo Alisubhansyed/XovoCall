@@ -1,6 +1,6 @@
 # LiveKit Outbound Calling Agent
 
-This project provides a production-ready solution for making outbound AI phone calls using LiveKit and Vobiz SIP trunks. The AI agent can place calls, wait for an answer, and hold a natural conversation with the recipient.
+This project provides a production-ready solution for making outbound AI phone calls using LiveKit and Telnyx SIP trunks. The AI agent can place calls, wait for an answer, and hold a natural conversation with the recipient.
 
 ## 📂 Project Structure
 
@@ -8,9 +8,9 @@ This project provides a production-ready solution for making outbound AI phone c
 |------|-------------|
 | `agent.py` | The main AI worker. It runs in the background, waits for dispatch jobs, and places outbound calls. |
 | `make_call.py` | A utility script to trigger calls. It dispatches the agent to a unique room with the target phone number. |
-| `setup_trunk.py` | Script to configure the LiveKit SIP Trunk with Vobiz credentials. |
+| `setup_trunk.py` | Script to create or update the LiveKit SIP trunk with Telnyx credentials. |
 | `transfer_call.md` | Guide for configuring and using SIP transfers. |
-| `.env.example` | Template for environment variables and secrets. |
+| `.env` | Local environment variables and secrets (ignored by Git). |
 | `requirements.txt` | List of Python dependencies. |
 
 ---
@@ -23,17 +23,16 @@ Ensure you have the following installed:
 - **Python 3.9+**
 - **uv** (recommended for fast package management) - [Install uv](https://github.com/astral-sh/uv)
 
-### 2. LiveKit & Vobiz Credentials
+### 2. LiveKit & Telnyx Credentials
 
 You will need the following accounts:
 
 1.  **LiveKit Cloud Account**: Get your Project URL, API Key, and Secret from [cloud.livekit.io](https://cloud.livekit.io).
-2.  **Vobiz Account**:
-    *   Log in to the **Vobiz Console Platform**.
-    *   Navigate to your SIP Trunk settings to find:
-        *   SIP Domain (e.g., `xxx.sip.vobiz.ai`)
-        *   Username & Password
-    *   Get your DID Number (e.g., `+91...`).
+2.  **Telnyx Account**:
+    *   Buy a phone number in the Telnyx Mission Control Portal.
+    *   Create an FQDN SIP connection pointed at your LiveKit SIP endpoint.
+    *   Configure credential authentication and an outbound voice profile.
+    *   Save the SIP username, password, and Telnyx number in E.164 format.
 3.  **OpenAI / Deepgram Keys**:
     *   OpenAI API Key (for LLM and optional TTS)
     *   Deepgram API Key (for STT)
@@ -66,19 +65,16 @@ You will need the following accounts:
     OPENAI_API_KEY=...
     DEEPGRAM_API_KEY=...
     
-    # SIP Config
-    VOBIZ_SIP_DOMAIN=...
-    VOBIZ_USERNAME=...
-    VOBIZ_PASSWORD=...
-    VOBIZ_OUTBOUND_NUMBER=+91...
+    # Telnyx SIP Config
+    TELNYX_SIP_DOMAIN=sip.telnyx.com
+    TELNYX_USERNAME=...
+    TELNYX_PASSWORD=...
+    TELNYX_OUTBOUND_NUMBER=+1...
+    SIP_TRUNK_ID=ST_...
     ```
-3.  **Set Trunk ID in `agent.py`**:
-    *   If you haven't created a trunk yet, you'll need to create one using the LiveKit CLI or setup script.
-    *   Once created, get the `TRUNK_ID` (starts with `ST_...`).
-    *   Open `agent.py` and update line 25:
-        ```python
-        OUTBOUND_TRUNK_ID = "ST_xxxxxxxxx"
-        ```
+3.  **Configure the trunk**:
+    *   Run `uv run python setup_trunk.py` to create the LiveKit outbound trunk.
+    *   Copy the returned `SIP_TRUNK_ID` (starts with `ST_...`) into `.env` and `config.json`.
 
 ---
 
@@ -110,7 +106,7 @@ uv run python make_call.py --to +919988776655 (your number)
 1.  `make_call.py` sends a "dispatch" request to LiveKit.
 2.  LiveKit assigns the job to your running `agent.py`.
 3.  The agent joins a secure room (e.g., `call-9148...`).
-4.  The agent dials the phone number via the Vobiz SIP trunk.
+4.  The agent dials the phone number via the Telnyx SIP trunk.
 5.  **When the user answers**, the agent will start listening and speaking.
 6.  **Call Transfer**: You can ask the agent to transfer you.
     *   *Default*: "Transfer me." -> Transfers to the configured default number.
@@ -126,8 +122,8 @@ uv run python make_call.py --to +919988776655 (your number)
     - Ensure dependencies are installed (`uv pip install ...`).
 
 - **Call not connecting?**
-    - Check `OUTBOUND_TRUNK_ID` in `agent.py`.
-    - Verify your Vobiz SIP credentials and balance.
+    - Check `SIP_TRUNK_ID` in `.env` or `config.json`.
+    - Verify your Telnyx SIP credentials, outbound voice profile, allowed destinations, and balance.
     - Ensure the phone number includes the country code (e.g., `+91`).
 
 - **No audio?**

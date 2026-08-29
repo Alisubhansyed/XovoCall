@@ -15,7 +15,6 @@ Complete setup guide for a **brand-new machine**. Follow every step in order.
 | An OpenAI API key | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) |
 | A Supabase project | [app.supabase.com](https://app.supabase.com) |
 | A Cal.com account | [app.cal.com](https://app.cal.com) |
-| A Telegram Bot (for notifications) | Create via [@BotFather](https://t.me/BotFather) |
 
 ---
 
@@ -133,10 +132,6 @@ SUPABASE_S3_ACCESS_KEY=your_access_key_id
 SUPABASE_S3_SECRET_KEY=your_secret_access_key
 SUPABASE_S3_ENDPOINT=https://your-project-ref.supabase.co/storage/v1/s3
 SUPABASE_S3_REGION=ap-south-1
-
-# Telegram — create bot via @BotFather
-TELEGRAM_BOT_TOKEN=1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-TELEGRAM_CHAT_ID=123456789
 
 # Call transfer fallback number
 DEFAULT_TRANSFER_NUMBER=+91XXXXXXXXXX
@@ -261,7 +256,7 @@ Replace with your real phone number including country code.
 | `config.json` | Agent settings (editable via UI) |
 | `db.py` | Supabase database helpers |
 | `calendar_tools.py` | Cal.com booking integration |
-| `notify.py` | Telegram notification sender |
+| `notify.py` | WhatsApp and webhook notification helpers |
 | `make_call.py` | Trigger outbound calls manually |
 | `supervisord.conf` | Process manager config (production) |
 | `requirements.txt` | All Python dependencies |

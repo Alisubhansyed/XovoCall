@@ -151,7 +151,7 @@ Save, re-run `python3 agent.py dev`, and both errors are gone.
    Watch the terminal output. Within a few seconds, you should see a message saying:
    `INFO:livekit.agents:registered worker {"id": "...", "url": "wss://..."}`
 
-   **Congratulations!** Your agent is now online and actively listening for incoming phone calls from Vobiz/LiveKit.
+   **Congratulations!** Your agent is now online and actively listening for phone calls from Telnyx through LiveKit.
 
 ---
 

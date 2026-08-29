@@ -23,7 +23,7 @@ def read_config():
     def get_val(key, env_key, default=""):
         return config.get(key) if config.get(key) else os.getenv(env_key, default)
 
-    return {
+    resolved = {
         "first_line": get_val("first_line", "FIRST_LINE", "Namaste! This is Aryan from RapidX AI — we help businesses automate with AI. Hmm, may I ask what kind of business you run?"),
         "agent_instructions": get_val("agent_instructions", "AGENT_INSTRUCTIONS", ""),
         "stt_min_endpointing_delay": float(get_val("stt_min_endpointing_delay", "STT_MIN_ENDPOINTING_DELAY", 0.6)),
@@ -38,12 +38,20 @@ def read_config():
         "sarvam_api_key": get_val("sarvam_api_key", "SARVAM_API_KEY", ""),
         "cal_api_key": get_val("cal_api_key", "CAL_API_KEY", ""),
         "cal_event_type_id": get_val("cal_event_type_id", "CAL_EVENT_TYPE_ID", ""),
-        "telegram_bot_token": get_val("telegram_bot_token", "TELEGRAM_BOT_TOKEN", ""),
-        "telegram_chat_id": get_val("telegram_chat_id", "TELEGRAM_CHAT_ID", ""),
         "supabase_url": get_val("supabase_url", "SUPABASE_URL", ""),
         "supabase_key": get_val("supabase_key", "SUPABASE_KEY", ""),
         **config
     }
+
+    # Keep the Supabase URL and JWT from the same project. Environment values
+    # are deployed as a pair and take precedence over stale dashboard settings.
+    env_supabase_url = os.getenv("SUPABASE_URL", "")
+    env_supabase_key = os.getenv("SUPABASE_KEY", "")
+    if env_supabase_url and env_supabase_key:
+        resolved["supabase_url"] = env_supabase_url
+        resolved["supabase_key"] = env_supabase_key
+
+    return resolved
 
 def write_config(data):
     config = read_config()
@@ -185,6 +193,7 @@ DEMO_PAGE_HTML = """<!DOCTYPE html>
     .btn-start:hover{background:#5a52e0;box-shadow:0 0 24px rgba(108,99,255,0.4)}
     .btn-end{background:#ef4444;color:#fff;display:none}
     .btn-end:hover{background:#dc2626}
+    .btn-audio{background:#334155;color:#fff;display:none;margin-top:10px}
     #status{font-size:13px;color:#8892a4;margin-top:16px;min-height:20px}
     .pulse{display:inline-block;width:8px;height:8px;border-radius:50%;background:#22c55e;margin-right:6px;animation:pulse 1.5s infinite}
     @keyframes pulse{0%,100%{box-shadow:0 0 4px #22c55e}50%{box-shadow:0 0 12px #22c55e}}
@@ -199,6 +208,7 @@ DEMO_PAGE_HTML = """<!DOCTYPE html>
     <div class="sub">AI-powered multilingual consultant · RapidX AI</div>
     <button class="btn btn-start" id="startBtn" onclick="startCall()">📞 Start Demo Call</button>
     <button class="btn btn-end" id="endBtn" onclick="endCall()">📵 End Call</button>
+    <button class="btn btn-audio" id="audioBtn" onclick="enableAudio()">🔊 Enable Audio</button>
     <div id="status">Click to start a live voice demo</div>
     <div class="vol-bar" id="volBar">
       <span id="b1" style="height:8px"></span><span id="b2" style="height:14px"></span>
@@ -209,6 +219,80 @@ DEMO_PAGE_HTML = """<!DOCTYPE html>
   <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
   <script>
     let room;
+    const remoteAudioElements = new Set();
+
+    function trackDetails(publication, participant, track) {
+      return {
+        participant: participant?.identity || 'unknown',
+        kind: track?.kind || publication?.kind || 'unknown',
+        name: track?.name || publication?.trackName || 'unknown',
+        sid: track?.sid || publication?.trackSid || 'unknown',
+        subscribed: publication?.isSubscribed ?? Boolean(track),
+        muted: publication?.isMuted ?? track?.isMuted ?? false,
+      };
+    }
+
+    function setupRoomAudio(activeRoom) {
+      activeRoom.on(LivekitClient.RoomEvent.ParticipantConnected, participant => {
+        console.info('[CLIENT] Participant connected', {identity: participant.identity});
+      });
+
+      activeRoom.on(LivekitClient.RoomEvent.TrackPublished, (publication, participant) => {
+        console.info('[CLIENT] Track published', trackDetails(publication, participant));
+      });
+
+      activeRoom.on(LivekitClient.RoomEvent.TrackSubscribed, (track, publication, participant) => {
+        console.info('[CLIENT] Track subscribed', trackDetails(publication, participant, track));
+        if (track.kind !== LivekitClient.Track.Kind.Audio) return;
+        const audioElement = track.attach();
+        audioElement.autoplay = true;
+        audioElement.playsInline = true;
+        remoteAudioElements.add(audioElement);
+        document.body.appendChild(audioElement);
+        const playback = audioElement.play();
+        if (playback) {
+          playback.then(() => {
+            console.info('[CLIENT] Audio playback started', trackDetails(publication, participant, track));
+          }).catch(error => {
+            console.error('[CLIENT] Audio playback failed', error);
+            document.getElementById('audioBtn').style.display = 'block';
+          });
+        }
+      });
+
+      activeRoom.on(LivekitClient.RoomEvent.TrackUnsubscribed, (track, publication, participant) => {
+        console.info('[CLIENT] Track unsubscribed', trackDetails(publication, participant, track));
+        track.detach().forEach(element => {
+          remoteAudioElements.delete(element);
+          element.remove();
+        });
+      });
+
+      activeRoom.on(LivekitClient.RoomEvent.TrackMuted, (publication, participant) => {
+        console.info('[CLIENT] Track muted', trackDetails(publication, participant));
+      });
+
+      activeRoom.on(LivekitClient.RoomEvent.TrackUnmuted, (publication, participant) => {
+        console.info('[CLIENT] Track unmuted', trackDetails(publication, participant));
+      });
+
+      activeRoom.on(LivekitClient.RoomEvent.AudioPlaybackStatusChanged, () => {
+        console.info('[CLIENT] Audio playback status', {canPlaybackAudio: activeRoom.canPlaybackAudio});
+        document.getElementById('audioBtn').style.display =
+          activeRoom.canPlaybackAudio ? 'none' : 'block';
+      });
+    }
+
+    async function enableAudio() {
+      if (!room) return;
+      try {
+        await room.startAudio();
+        document.getElementById('audioBtn').style.display = 'none';
+      } catch (e) {
+        setStatus('🔇 Browser blocked audio playback. Allow sound for this site and try again.');
+      }
+    }
+
     async function startCall() {
       document.getElementById('status').textContent = 'Connecting...';
       document.getElementById('startBtn').disabled = true;
@@ -216,7 +300,9 @@ DEMO_PAGE_HTML = """<!DOCTYPE html>
         const res = await fetch('/api/demo-token').then(r => r.json());
         if (res.error) throw new Error(res.error);
         room = new LivekitClient.Room();
+        setupRoomAudio(room);
         await room.connect(res.url, res.token, {autoSubscribe: true});
+        await enableAudio();
         await room.localParticipant.setMicrophoneEnabled(true);
         document.getElementById('startBtn').style.display = 'none';
         document.getElementById('endBtn').style.display = 'block';
@@ -230,9 +316,12 @@ DEMO_PAGE_HTML = """<!DOCTYPE html>
     }
     async function endCall() {
       if (room) { await room.disconnect(); room = null; }
+      remoteAudioElements.forEach(element => element.remove());
+      remoteAudioElements.clear();
       document.getElementById('startBtn').style.display = 'block';
       document.getElementById('startBtn').disabled = false;
       document.getElementById('endBtn').style.display = 'none';
+      document.getElementById('audioBtn').style.display = 'none';
       document.getElementById('volBar').style.display = 'none';
       setStatus('Call ended. Click to start again.');
     }
@@ -322,8 +411,9 @@ async def api_demo_token():
     """Generate a LiveKit room + access token for browser-based demo call."""
     config = read_config()
     try:
+        from datetime import timedelta
         from livekit.api import AccessToken, VideoGrants
-        import time, random
+        import random
         room_name = f"demo-{random.randint(10000,99999)}"
         api_key    = config.get("livekit_api_key") or os.environ.get("LIVEKIT_API_KEY","")
         api_secret = config.get("livekit_api_secret") or os.environ.get("LIVEKIT_API_SECRET","")
@@ -333,7 +423,7 @@ async def api_demo_token():
             .with_identity("demo-user") \
             .with_name("Demo Caller") \
             .with_grants(VideoGrants(room_join=True, room=room_name)) \
-            .with_ttl(3600) \
+            .with_ttl(timedelta(hours=1)) \
             .to_jwt()
 
         # Also dispatch the agent into the room
@@ -629,7 +719,6 @@ async def get_dashboard():
     <div class="nav-item" onclick="goTo('logs', this); loadLogs();"><span class="icon">📞</span> Call Logs</div>
     <div class="nav-item" onclick="goTo('crm', this); loadCRM();"><span class="icon">👥</span> CRM Contacts</div>
     <div class="nav-section" style="margin-top:12px;">Calling</div>
-    <div class="nav-item" onclick="goTo('outbound', this)"><span class="icon">📲</span> Outbound Calls</div>
     <div class="nav-item" onclick="goTo('languages', this); initLanguagePage();"><span class="icon">🌐</span> Language Presets</div>
     <div class="nav-item" onclick="goTo('demo', this); initDemo();"><span class="icon">✨</span> Demo Link</div>
   </div>
@@ -839,40 +928,6 @@ async def get_dashboard():
     </div>
   </div>
 
-  <!-- ── Outbound Calls Page ── -->
-  <div id="page-outbound" class="page">
-    <div class="page-header">
-      <div class="page-title">📲 Outbound Calls</div>
-      <div class="page-sub">Dispatch the AI agent to call any number instantly</div>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;">
-      <div class="section-card">
-        <div class="section-title">Single Call</div>
-        <div class="form-group">
-          <label>Phone Number (with country code)</label>
-          <input type="text" id="call-single-num" placeholder="+91XXXXXXXXXX" style="font-family:monospace;">
-          <div class="hint">Must start with + and country code e.g. +91</div>
-        </div>
-        <button class="btn btn-primary" onclick="makeSingleCall()" style="width:100%;">📞 Call Now</button>
-        <div id="single-call-status" style="margin-top:12px;font-size:13px;"></div>
-      </div>
-      <div class="section-card">
-        <div class="section-title">Bulk Call</div>
-        <div class="form-group">
-          <label>Phone Numbers (one per line)</label>
-          <textarea id="call-bulk-nums" rows="6" placeholder="+91XXXXXXXXXX&#10;+91YYYYYYYYYY&#10;+44ZZZZZZZZZ"></textarea>
-          <div class="hint">Each line is a separate call dispatched simultaneously</div>
-        </div>
-        <button class="btn btn-primary" onclick="makeBulkCall()" style="width:100%;">🚀 Call All Numbers</button>
-        <div id="bulk-call-status" style="margin-top:12px;font-size:13px;"></div>
-      </div>
-    </div>
-    <div class="section-card" id="call-results-card" style="display:none;">
-      <div class="section-title">Call Results</div>
-      <div id="call-results-body"></div>
-    </div>
-  </div>
-
   <!-- ── Demo Link Page ── -->
   <div id="page-demo" class="page">
     <div class="page-header">
@@ -896,7 +951,7 @@ async def get_dashboard():
     </div>
     <div class="section-card" style="max-width:640px;margin-top:0;">
       <div class="section-title">Embedded Preview</div>
-      <iframe id="demo-iframe" src="" style="width:100%;height:520px;border:none;border-radius:12px;background:#0f1117;display:none;"></iframe>
+      <iframe id="demo-iframe" src="" allow="microphone; autoplay" style="width:100%;height:520px;border:none;border-radius:12px;background:#0f1117;display:none;"></iframe>
       <div style="font-size:12px;color:var(--muted);margin-top:8px;">The demo runs inside your dashboard. Use the generated link to share with others.</div>
     </div>
   </div>
@@ -927,8 +982,6 @@ async def get_dashboard():
       <div class="form-row">
         <div class="form-group"><label>Cal.com API Key</label><input type="password" id="cal_api_key" value="{config.get('cal_api_key', '')}"></div>
         <div class="form-group"><label>Cal.com Event Type ID</label><input type="text" id="cal_event_type_id" value="{config.get('cal_event_type_id', '')}"></div>
-        <div class="form-group"><label>Telegram Bot Token</label><input type="password" id="telegram_bot_token" value="{config.get('telegram_bot_token', '')}"></div>
-        <div class="form-group"><label>Telegram Chat ID</label><input type="text" id="telegram_chat_id" value="{config.get('telegram_chat_id', '')}"></div>
         <div class="form-group"><label>Supabase URL</label><input type="text" id="supabase_url" value="{config.get('supabase_url', '')}"></div>
         <div class="form-group"><label>Supabase Anon Key</label><input type="password" id="supabase_key" value="{config.get('supabase_key', '')}"></div>
       </div>
@@ -1193,7 +1246,6 @@ async function saveConfig(section) {{
       livekit_api_key: get('livekit_api_key'), livekit_api_secret: get('livekit_api_secret'),
       openai_api_key: get('openai_api_key'), sarvam_api_key: get('sarvam_api_key'),
       cal_api_key: get('cal_api_key'), cal_event_type_id: get('cal_event_type_id'),
-      telegram_bot_token: get('telegram_bot_token'), telegram_chat_id: get('telegram_chat_id'),
       supabase_url: get('supabase_url'), supabase_key: get('supabase_key'),
     }});
   }}
@@ -1247,7 +1299,7 @@ function renderLangGrid() {{
       border:2px solid ${{id===currentLangPreset ? p.color : 'var(--border)'}};
       border-radius:12px;padding:18px;cursor:pointer;transition:all 0.15s;
       ${{id===currentLangPreset ? 'box-shadow:0 0 16px rgba(108,99,255,0.2)' : ''}}
-    " onmouseover="this.style.borderColor='${{p.color}}'" onmouseout="this.style.borderColor='${{id===currentLangPreset?p.color:'var(--border)}}'">
+    " onmouseover="this.style.borderColor='${{p.color}}'" onmouseout="this.style.borderColor='${{id===currentLangPreset?p.color:'var(--border)'}}'">
       <div style="font-size:28px;margin-bottom:8px;">${{p.flag}}</div>
       <div style="font-weight:700;font-size:14px;color:${{id===currentLangPreset?p.color:'var(--text)'}}">${{p.label}}</div>
       <div style="font-size:11px;color:var(--muted);margin-top:3px;">${{p.sub}}</div>
@@ -1275,56 +1327,6 @@ async function selectLangPreset(id) {{
     document.body.appendChild(toast);
     setTimeout(()=>toast.remove(), 2500);
   }} catch(e) {{ alert('Failed to save: ' + e); }}
-}}
-
-// ── Outbound Calls ─────────────────────────────────────────────────────────── 
-async function makeSingleCall() {{
-  const phone = document.getElementById('call-single-num').value.trim();
-  if (!phone) return;
-  const el = document.getElementById('single-call-status');
-  el.textContent = '⏳ Dispatching...';
-  el.style.color = 'var(--muted)';
-  try {{
-    const res = await fetch('/api/call/single', {{
-      method:'POST', headers:{{'Content-Type':'application/json'}},
-      body: JSON.stringify({{phone}})
-    }}).then(r=>r.json());
-    if (res.status === 'ok') {{
-      el.innerHTML = `✅ Call dispatched! Dispatch ID: <code>${{res.dispatch_id}}</code>`;
-      el.style.color = 'var(--green)';
-    }} else {{
-      el.textContent = '❌ ' + res.message;
-      el.style.color = 'var(--red)';
-    }}
-  }} catch(e) {{
-    el.textContent = '❌ Error: ' + e;
-    el.style.color = 'var(--red)';
-  }}
-}}
-
-async function makeBulkCall() {{
-  const nums = document.getElementById('call-bulk-nums').value.trim();
-  if (!nums) return;
-  const el = document.getElementById('bulk-call-status');
-  el.textContent = '⏳ Dispatching all numbers...';
-  try {{
-    const res = await fetch('/api/call/bulk', {{
-      method:'POST', headers:{{'Content-Type':'application/json'}},
-      body: JSON.stringify({{numbers: nums}})
-    }}).then(r=>r.json());
-    const results = res.results || [];
-    document.getElementById('call-results-card').style.display = 'block';
-    document.getElementById('call-results-body').innerHTML = results.map(r => `
-      <div style="display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--border);">
-        <span style="font-family:monospace;">${{r.phone}}</span>
-        <span class="badge ${{r.status==='ok'?'badge-green':'badge-gray'}}">${{r.status==='ok'?'✅ Sent':'❌ '+r.message}}</span>
-      </div>`).join('');
-    el.textContent = `✅ ${{results.filter(r=>r.status==='ok').length}}/${{results.length}} calls dispatched`;
-    el.style.color = 'var(--green)';
-  }} catch(e) {{
-    el.textContent = '❌ Error: ' + e;
-    el.style.color = 'var(--red)';
-  }}
 }}
 
 // ── Demo Link ─────────────────────────────────────────────────────────────────
@@ -1367,4 +1369,6 @@ loadDashboard();
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("ui_server:app", host="0.0.0.0", port=8000, reload=True)
+    # Passing the app object avoids importing this module a second time on
+    # Windows, which would register the Prometheus collectors twice.
+    uvicorn.run(app, host="0.0.0.0", port=8000)
