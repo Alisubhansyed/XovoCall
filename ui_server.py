@@ -1758,4 +1758,4 @@ if __name__ == "__main__":
     import uvicorn
     # Passing the app object avoids importing this module a second time on
     # Windows, which would register the Prometheus collectors twice.
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8001)
