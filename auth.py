@@ -39,6 +39,7 @@ PUBLIC_PATHS = {
     "/health",
     "/demo",
     "/api/demo-token",
+    "/api/stripe/webhook",
     "/internal/record-call",
     "/metrics",
 }

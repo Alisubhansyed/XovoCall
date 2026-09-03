@@ -75,6 +75,27 @@ def get_user_organization(access_token: str) -> str | None:
         return None
 
 
+def get_user_workspace_membership(access_token: str) -> tuple[str, str] | None:
+    """Return the authenticated user's workspace ID and membership role."""
+    supabase = get_supabase(access_token)
+    if not supabase:
+        return None
+    try:
+        result = (
+            supabase.table("organization_members")
+            .select("organization_id, role")
+            .limit(1)
+            .execute()
+        )
+        rows = result.data or []
+        if not rows:
+            return None
+        return str(rows[0]["organization_id"]), str(rows[0].get("role") or "viewer")
+    except Exception as exc:
+        logger.error(f"Failed to resolve user workspace membership: {exc}")
+        return None
+
+
 def fetch_workspace_settings(
     access_token: str | None = None,
     organization_id: str | None = None,
@@ -114,6 +135,97 @@ def save_workspace_settings(access_token: str, settings: dict) -> bool:
     except Exception as exc:
         logger.error(f"Failed to save workspace settings: {exc}")
         return False
+
+
+def save_workspace_settings_for_organization(organization_id: str, settings: dict) -> bool:
+    """Merge workspace settings from a verified server-side workflow."""
+    supabase = get_supabase()
+    if not supabase or not organization_id:
+        return False
+    try:
+        current = fetch_workspace_settings(organization_id=organization_id)
+        current.update(settings)
+        result = (
+            supabase.table("workspace_settings")
+            .update({"settings": current, "updated_at": datetime.now(timezone.utc).isoformat()})
+            .eq("organization_id", organization_id)
+            .execute()
+        )
+        return bool(result.data)
+    except Exception as exc:
+        logger.error(f"Failed to save server-side workspace settings: {exc}")
+        return False
+
+
+def create_phone_subscription(data: dict) -> dict | None:
+    supabase = get_supabase()
+    if not supabase:
+        return None
+    try:
+        result = supabase.table("phone_number_subscriptions").insert(data).execute()
+        return dict(result.data[0]) if result.data else None
+    except Exception as exc:
+        logger.error(f"Failed to create phone subscription: {exc}")
+        return None
+
+
+def update_phone_subscription(order_id: str, data: dict, expected_status: str | None = None) -> dict | None:
+    supabase = get_supabase()
+    if not supabase:
+        return None
+    try:
+        payload = {**data, "updated_at": datetime.now(timezone.utc).isoformat()}
+        query = supabase.table("phone_number_subscriptions").update(payload).eq("id", order_id)
+        if expected_status:
+            query = query.eq("status", expected_status)
+        result = query.execute()
+        return dict(result.data[0]) if result.data else None
+    except Exception as exc:
+        logger.error(f"Failed to update phone subscription {order_id}: {exc}")
+        return None
+
+
+def get_phone_subscription(order_id: str) -> dict | None:
+    supabase = get_supabase()
+    if not supabase:
+        return None
+    try:
+        result = (
+            supabase.table("phone_number_subscriptions")
+            .select("*")
+            .eq("id", order_id)
+            .limit(1)
+            .execute()
+        )
+        return dict(result.data[0]) if result.data else None
+    except Exception as exc:
+        logger.error(f"Failed to load phone subscription {order_id}: {exc}")
+        return None
+
+
+def has_active_phone_checkout(organization_id: str) -> bool:
+    supabase = get_supabase()
+    if not supabase:
+        return True
+    try:
+        result = (
+            supabase.table("phone_number_subscriptions")
+            .select("id")
+            .eq("organization_id", organization_id)
+            .in_(
+                "status",
+                [
+                    "pending_checkout", "paid", "purchasing", "active",
+                    "active_settings_error", "manual_review", "refund_required",
+                ],
+            )
+            .limit(1)
+            .execute()
+        )
+        return bool(result.data)
+    except Exception as exc:
+        logger.error(f"Failed to check active phone checkout: {exc}")
+        return True
 # ─── save_call_log ────────────────────────────────────────────────────────────
 
 def save_call_log(

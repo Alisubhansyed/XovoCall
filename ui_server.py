@@ -2,6 +2,9 @@ import json
 import html as html_lib
 import logging
 import os
+import re
+import time
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from dotenv import load_dotenv
@@ -9,6 +12,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import auth
+import telnyx_numbers
+import stripe_billing
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ui-server")
@@ -29,8 +34,12 @@ WORKSPACE_CONFIG_KEYS = {
     "llm_model", "llm_provider", "tts_voice", "tts_language",
     "tts_provider", "stt_provider", "stt_language", "lang_preset",
     "max_turns", "openai_api_key", "sarvam_api_key", "cal_api_key",
-    "cal_event_type_id", "elevenlabs_voice_id",
+    "cal_event_type_id", "elevenlabs_voice_id", "telnyx_outbound_number",
+    "telnyx_number_order_id", "telnyx_number_order_status",
 }
+
+TELNYX_SEARCH_TTL_SECONDS = 10 * 60
+_telnyx_search_quotes: dict[tuple[str, str], dict] = {}
 
 def read_config(access_token: str | None = None, organization_id: str | None = None):
     config = {}
@@ -233,6 +242,248 @@ async def api_post_config(request: Request):
         raise HTTPException(status_code=503, detail="Private workspace is not provisioned")
     logger.info(f"Workspace configuration updated for user {request.state.user.id}.")
     return {"status": "success"}
+
+
+def _telnyx_workspace(request: Request, *, require_owner: bool = False) -> tuple[str, str]:
+    """Resolve Telnyx server credentials and the current workspace."""
+    api_key = os.getenv("TELNYX_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="Phone number purchasing is not configured")
+
+    import db
+
+    membership = db.get_user_workspace_membership(request.state.access_token)
+    if not membership:
+        raise HTTPException(status_code=403, detail="Workspace membership could not be verified")
+    organization_id, role = membership
+    if require_owner and role not in {"owner", "admin"}:
+        raise HTTPException(status_code=403, detail="Only a workspace owner can purchase phone numbers")
+    return organization_id, api_key
+
+
+@app.get("/api/telnyx/numbers")
+async def api_search_telnyx_numbers(request: Request):
+    organization_id, api_key = _telnyx_workspace(request)
+    country_code = request.query_params.get("country_code", "US").strip().upper()
+    area_code = request.query_params.get("area_code", "").strip()
+    locality = request.query_params.get("locality", "").strip()
+    phone_number_type = request.query_params.get("phone_number_type", "local").strip()
+
+    if not re.fullmatch(r"[A-Z]{2}", country_code):
+        raise HTTPException(status_code=400, detail="Country must be a two-letter ISO code")
+    if area_code and not re.fullmatch(r"[0-9]{1,8}", area_code):
+        raise HTTPException(status_code=400, detail="Area code must contain digits only")
+    if len(locality) > 80 or (locality and not re.fullmatch(r"[\w .,'-]+", locality, re.UNICODE)):
+        raise HTTPException(status_code=400, detail="Enter a valid city or locality")
+    if phone_number_type not in {"local", "toll-free", "mobile", "national", "shared-cost"}:
+        raise HTTPException(status_code=400, detail="Unsupported phone number type")
+
+    try:
+        numbers = await telnyx_numbers.search_available_numbers(
+            api_key,
+            country_code=country_code,
+            area_code=area_code,
+            locality=locality,
+            phone_number_type=phone_number_type,
+        )
+    except telnyx_numbers.TelnyxAPIError as exc:
+        logger.warning("Telnyx number search failed for workspace %s: %s", organization_id, exc)
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    now = time.monotonic()
+    for key, quote in list(_telnyx_search_quotes.items()):
+        if quote["expires_at"] <= now:
+            _telnyx_search_quotes.pop(key, None)
+    for number in numbers:
+        _telnyx_search_quotes[(organization_id, number["phone_number"])] = {
+            "expires_at": now + TELNYX_SEARCH_TTL_SECONDS,
+            "country_code": country_code,
+            "phone_number_type": phone_number_type,
+            "cost": {
+                "monthly_cost": number["monthly_cost"],
+                "upfront_cost": number["upfront_cost"],
+                "currency": number["currency"],
+            },
+        }
+    return {"numbers": numbers, "quote_expires_in": TELNYX_SEARCH_TTL_SECONDS}
+
+
+@app.post("/api/stripe/phone-checkout")
+async def api_create_phone_checkout(request: Request):
+    if os.getenv("TELNYX_NUMBER_PURCHASES_ENABLED", "false").lower() not in {"1", "true", "yes"}:
+        raise HTTPException(status_code=503, detail="Phone number purchasing is currently disabled")
+    organization_id, _ = _telnyx_workspace(request, require_owner=True)
+    body = await request.json()
+    phone_number = str(body.get("phone_number", "")).strip()
+    if not re.fullmatch(r"\+[1-9][0-9]{7,14}", phone_number):
+        raise HTTPException(status_code=400, detail="Invalid E.164 phone number")
+
+    quote_key = (organization_id, phone_number)
+    quote = _telnyx_search_quotes.get(quote_key)
+    if not quote or quote["expires_at"] <= time.monotonic():
+        _telnyx_search_quotes.pop(quote_key, None)
+        raise HTTPException(status_code=409, detail="This search result expired. Search again before purchasing")
+    try:
+        monthly_amount_minor = int(
+            (Decimal(quote["cost"]["monthly_cost"]) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Telnyx did not return a valid monthly price") from exc
+    currency = str(quote["cost"]["currency"]).strip().lower()
+    if monthly_amount_minor <= 0 or not re.fullmatch(r"[a-z]{3}", currency):
+        raise HTTPException(status_code=422, detail="This number cannot be billed as a monthly subscription")
+
+    import db
+
+    if db.has_active_phone_checkout(organization_id):
+        raise HTTPException(status_code=409, detail="This workspace already has an active phone subscription or checkout")
+    pending = db.create_phone_subscription(
+        {
+            "organization_id": organization_id,
+            "user_id": str(request.state.user.id),
+            "phone_number": phone_number,
+            "country_code": quote["country_code"],
+            "phone_number_type": quote["phone_number_type"],
+            "monthly_amount_minor": monthly_amount_minor,
+            "currency": currency,
+            "status": "pending_checkout",
+        }
+    )
+    if not pending:
+        raise HTTPException(status_code=503, detail="Billing database is not ready. Run the Stripe billing migration")
+
+    base_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    try:
+        session = await stripe_billing.create_phone_subscription_checkout(
+            order_id=pending["id"],
+            organization_id=organization_id,
+            phone_number=phone_number,
+            monthly_amount_minor=monthly_amount_minor,
+            currency=currency,
+            customer_email=str(getattr(request.state.user, "email", "") or ""),
+            success_url=f"{base_url}/dashboard?phone_checkout=success",
+            cancel_url=f"{base_url}/dashboard?phone_checkout=cancelled",
+        )
+    except Exception as exc:
+        logger.error("Stripe Checkout creation failed: %s", exc)
+        db.update_phone_subscription(pending["id"], {"status": "checkout_failed", "error_message": str(exc)[:300]})
+        raise HTTPException(status_code=502, detail="Unable to start Stripe Checkout") from exc
+
+    updated = db.update_phone_subscription(
+        pending["id"], {"stripe_checkout_session_id": session.id}, expected_status="pending_checkout"
+    )
+    if not updated:
+        await stripe_billing.expire_checkout(session.id)
+        raise HTTPException(status_code=503, detail="Unable to persist the Stripe Checkout session")
+    _telnyx_search_quotes.pop(quote_key, None)
+    return {"checkout_url": session.url}
+
+
+@app.post("/api/stripe/webhook")
+async def api_stripe_webhook(request: Request):
+    payload = await request.body()
+    signature = request.headers.get("Stripe-Signature", "")
+    try:
+        event = stripe_billing.verify_webhook(payload, signature)
+    except Exception as exc:
+        logger.warning("Rejected Stripe webhook: %s", exc)
+        return JSONResponse({"error": "invalid_signature"}, status_code=400)
+
+    if event["type"] == "checkout.session.expired":
+        expired_session = event["data"]["object"]
+        expired_order_id = str((expired_session.get("metadata") or {}).get("phone_order_id", ""))
+        if expired_order_id:
+            import db
+            db.update_phone_subscription(
+                expired_order_id, {"status": "checkout_expired"}, expected_status="pending_checkout"
+            )
+        return {"received": True}
+    if event["type"] not in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
+        return {"received": True}
+    session = event["data"]["object"]
+    if session.get("payment_status") == "unpaid":
+        return {"received": True}
+    metadata = session.get("metadata") or {}
+    order_id = str(metadata.get("phone_order_id", ""))
+    if not order_id:
+        return JSONResponse({"error": "missing_order_reference"}, status_code=400)
+
+    import db
+
+    order = db.get_phone_subscription(order_id)
+    if not order:
+        return JSONResponse({"error": "unknown_order"}, status_code=404)
+    if order.get("stripe_checkout_session_id") != session.get("id"):
+        return JSONResponse({"error": "checkout_mismatch"}, status_code=409)
+    if order.get("status") == "active":
+        return {"received": True, "status": "already_fulfilled"}
+
+    subscription_id = str(session.get("subscription") or "")
+    claimed = db.update_phone_subscription(
+        order_id,
+        {
+            "status": "purchasing",
+            "stripe_customer_id": str(session.get("customer") or ""),
+            "stripe_subscription_id": subscription_id,
+        },
+        expected_status="pending_checkout",
+    )
+    if not claimed:
+        return {"received": True, "status": "already_processing"}
+
+    api_key = os.getenv("TELNYX_API_KEY", "").strip()
+    try:
+        available = await telnyx_numbers.search_available_numbers(
+            api_key,
+            country_code=order["country_code"],
+            phone_number_type=order.get("phone_number_type") or "local",
+            phone_number=order["phone_number"],
+            limit=1,
+        )
+        if not any(item["phone_number"] == order["phone_number"] for item in available):
+            raise telnyx_numbers.TelnyxAPIError("The selected number is no longer available", status_code=409)
+        telnyx_order = await telnyx_numbers.create_number_order(
+            api_key,
+            phone_number=order["phone_number"],
+            connection_id=os.getenv("TELNYX_CONNECTION_ID", "").strip(),
+            customer_reference=f"workspace:{order['organization_id']}",
+        )
+    except telnyx_numbers.TelnyxAPIError as exc:
+        if exc.uncertain:
+            db.update_phone_subscription(
+                order_id, {"status": "manual_review", "error_message": str(exc)[:300]}
+            )
+            logger.error("Telnyx result for paid phone order %s is uncertain: %s", order_id, exc)
+            return {"received": True, "status": "manual_review"}
+        refunded = await stripe_billing.cancel_and_refund_checkout(session["id"], subscription_id)
+        status = "refunded" if refunded else "refund_required"
+        db.update_phone_subscription(order_id, {"status": status, "error_message": str(exc)[:300]})
+        logger.error("Paid phone order %s could not be fulfilled: %s", order_id, exc)
+        return {"received": True, "status": status}
+    except Exception as exc:
+        refunded = await stripe_billing.cancel_and_refund_checkout(session["id"], subscription_id)
+        status = "refunded" if refunded else "refund_required"
+        db.update_phone_subscription(order_id, {"status": status, "error_message": str(exc)[:300]})
+        logger.exception("Unexpected phone fulfillment failure for %s", order_id)
+        return {"received": True, "status": status}
+
+    saved = db.save_workspace_settings_for_organization(
+        order["organization_id"],
+        {
+            "telnyx_outbound_number": telnyx_order["phone_number"],
+            "telnyx_number_order_id": telnyx_order["id"],
+            "telnyx_number_order_status": telnyx_order["status"],
+            "stripe_phone_subscription_id": subscription_id,
+        },
+    )
+    db.update_phone_subscription(
+        order_id,
+        {
+            "status": "active" if saved else "active_settings_error",
+            "telnyx_order_id": telnyx_order["id"],
+        },
+    )
+    return {"received": True, "status": "active" if saved else "active_settings_error"}
 
 @app.get("/api/logs")
 async def api_get_logs(request: Request):
@@ -1042,6 +1293,7 @@ async def get_dashboard(request: Request):
   <symbol id="i-wave" viewBox="0 0 24 24"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8M16 7l2 2M14 9l2 2"/></symbol>
   <symbol id="i-phone" viewBox="0 0 24 24"><path d="M22 16.9v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.69 2.8a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.33 1.85.56 2.81.69A2 2 0 0 1 22 16.9z"/></symbol>
+  <symbol id="i-number" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7 9h.01M11 9h6M7 13h.01M11 13h6M7 17h.01M11 17h4"/></symbol>
   <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
   <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
   <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="m12 3-1.2 3.2L7.5 7.5l3.3 1.3L12 12l1.2-3.2 3.3-1.3-3.3-1.3L12 3zM5 13l-.8 2.2L2 16l2.2.8L5 19l.8-2.2L8 16l-2.2-.8L5 13zM18 14l-1 2.7-2.7 1L17 19l1 2.7 1-2.7 2.7-1-2.7-1L18 14z"/></symbol>
@@ -1095,6 +1347,7 @@ async def get_dashboard(request: Request):
     <div class="nav-item" onclick="goTo('logs', this); loadLogs();"><span class="icon"><svg class="ui-icon"><use href="#i-phone"/></svg></span> Call Logs</div>
     <div class="nav-item" onclick="goTo('crm', this); loadCRM();"><span class="icon"><svg class="ui-icon"><use href="#i-users"/></svg></span> CRM Contacts</div>
     <div class="nav-section" style="margin-top:12px;">Calling</div>
+    <div class="nav-item" onclick="goTo('numbers', this)"><span class="icon"><svg class="ui-icon"><use href="#i-number"/></svg></span> Buy a Number</div>
     <div class="nav-item" onclick="goTo('languages', this); initLanguagePage();"><span class="icon"><svg class="ui-icon"><use href="#i-globe"/></svg></span> Language Presets</div>
     <div class="nav-item" onclick="goTo('demo', this); initDemo();"><span class="icon"><svg class="ui-icon"><use href="#i-sparkles"/></svg></span> Demo Link</div>
   </div>
@@ -1284,6 +1537,61 @@ async def get_dashboard(request: Request):
   </div>
 
   <!-- ── Language Presets Page ── -->
+  <div id="page-numbers" class="page">
+    <div class="page-header">
+      <div class="page-title">Buy a Phone Number</div>
+      <div class="page-sub">Search live Telnyx inventory and purchase a number for this workspace</div>
+    </div>
+    <div class="section-card">
+      <div class="section-title">Current Workspace Number</div>
+      <div id="workspace-number" style="font-size:20px;font-weight:700;font-family:monospace;">{config.get('telnyx_outbound_number') or 'No number purchased yet'}</div>
+      <div id="workspace-number-status" class="hint">Order status: {config.get('telnyx_number_order_status') or 'not configured'}</div>
+    </div>
+    <div class="section-card">
+      <div class="section-title">Search Available Numbers</div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Country code</label>
+          <input type="text" id="number-country" value="US" maxlength="2" placeholder="US">
+          <div class="hint">Two-letter ISO code, for example US or CA.</div>
+        </div>
+        <div class="form-group">
+          <label>Number type</label>
+          <select id="number-type">
+            <option value="local">Local</option>
+            <option value="toll-free">Toll-free</option>
+            <option value="mobile">Mobile</option>
+            <option value="national">National</option>
+            <option value="shared-cost">Shared cost</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Area code</label>
+          <input type="text" id="number-area-code" inputmode="numeric" placeholder="e.g. 512">
+        </div>
+        <div class="form-group">
+          <label>City / locality</label>
+          <input type="text" id="number-locality" placeholder="e.g. Austin">
+        </div>
+      </div>
+      <button class="btn btn-primary" id="number-search-button" onclick="searchTelnyxNumbers()"><svg class="ui-icon"><use href="#i-refresh"/></svg> Search Numbers</button>
+      <div id="number-search-status" class="hint" style="margin-top:12px;"></div>
+    </div>
+    <div class="section-card">
+      <div class="section-title">Available Numbers</div>
+      <div class="hint" style="margin:-10px 0 14px;">The displayed Telnyx monthly price becomes your ongoing Stripe subscription. The Telnyx upfront price is not charged to you.</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Phone number</th><th>Location</th><th>Features</th><th>Monthly subscription</th><th>Action</th></tr></thead>
+          <tbody id="number-results"><tr><td colspan="5" style="text-align:center;padding:32px;color:var(--muted);">Search to view available numbers.</td></tr></tbody>
+        </table>
+      </div>
+      <div class="hint" style="margin-top:14px;">Some countries require identity, address, or regulatory documents. Such orders can remain pending until those requirements are completed in Telnyx.</div>
+    </div>
+  </div>
+
   <div id="page-languages" class="page">
     <div class="page-header">
       <div class="page-title">Language Presets</div>
@@ -1651,6 +1959,96 @@ async function saveConfig(section) {{
 
 
 // ── Language Presets ─────────────────────────────────────────────────────────
+function telnyxError(data, fallback) {{
+  return data && (data.detail || data.error) ? (data.detail || data.error) : fallback;
+}}
+
+function formatTelnyxCost(amount, currency) {{
+  if (amount === '' || amount === null || amount === undefined) return 'Not listed';
+  const numeric = Number(amount);
+  if (Number.isFinite(numeric)) {{
+    try {{ return new Intl.NumberFormat(undefined, {{style:'currency', currency:currency || 'USD'}}).format(numeric); }} catch (_) {{}}
+  }}
+  return `${{amount}} ${{currency || ''}}`.trim();
+}}
+
+async function searchTelnyxNumbers() {{
+  const button = document.getElementById('number-search-button');
+  const status = document.getElementById('number-search-status');
+  const tbody = document.getElementById('number-results');
+  const params = new URLSearchParams({{
+    country_code: document.getElementById('number-country').value.trim().toUpperCase(),
+    phone_number_type: document.getElementById('number-type').value,
+    area_code: document.getElementById('number-area-code').value.trim(),
+    locality: document.getElementById('number-locality').value.trim(),
+  }});
+  button.disabled = true;
+  status.textContent = 'Searching live Telnyx inventory...';
+  tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:32px;color:var(--muted);">Searching...</td></tr>';
+  try {{
+    const response = await fetch('/api/telnyx/numbers?' + params.toString());
+    const result = await response.json().catch(() => ({{}}));
+    if (!response.ok) throw new Error(telnyxError(result, 'Number search failed'));
+    const numbers = result.numbers || [];
+    status.textContent = numbers.length
+      ? `${{numbers.length}} number${{numbers.length === 1 ? '' : 's'}} found. Results expire in 10 minutes.`
+      : 'No matching numbers were found. Try removing the area code or city.';
+    if (!numbers.length) {{
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:32px;color:var(--muted);">No available numbers found.</td></tr>';
+      return;
+    }}
+    tbody.innerHTML = numbers.map(number => `
+      <tr>
+        <td style="font-family:monospace;font-weight:700;">${{escapeHtml(number.phone_number)}}</td>
+        <td>${{escapeHtml((number.regions || []).join(', ') || '—')}}</td>
+        <td>${{escapeHtml((number.features || []).join(', ') || 'voice')}}</td>
+        <td>${{escapeHtml(formatTelnyxCost(number.monthly_cost, number.currency))}} / month</td>
+        <td><button class="btn btn-primary btn-sm telnyx-buy-button"
+          data-number="${{escapeHtml(number.phone_number)}}"
+          data-monthly="${{escapeHtml(number.monthly_cost)}}"
+          data-currency="${{escapeHtml(number.currency)}}"
+          onclick="purchaseTelnyxNumber(this)">Buy Number</button></td>
+      </tr>`).join('');
+  }} catch (error) {{
+    status.textContent = error.message;
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;padding:32px;color:var(--red);">${{escapeHtml(error.message)}}</td></tr>`;
+  }} finally {{
+    button.disabled = false;
+  }}
+}}
+
+async function purchaseTelnyxNumber(button) {{
+  const phoneNumber = button.dataset.number;
+  const currency = button.dataset.currency || 'USD';
+  const monthly = formatTelnyxCost(button.dataset.monthly, currency);
+  const confirmed = window.confirm(
+    `Subscribe to ${{phoneNumber}} for ${{monthly}} per month?\n\nThere is no upfront charge. You will continue to be billed monthly until the subscription is cancelled.`
+  );
+  if (!confirmed) return;
+
+  const allButtons = document.querySelectorAll('.telnyx-buy-button');
+  allButtons.forEach(item => item.disabled = true);
+  const originalText = button.textContent;
+  button.textContent = 'Purchasing...';
+  const status = document.getElementById('number-search-status');
+  status.textContent = `Submitting the order for ${{phoneNumber}}...`;
+  try {{
+    const response = await fetch('/api/stripe/phone-checkout', {{
+      method: 'POST',
+      headers: csrfHeaders({{'Content-Type':'application/json'}}),
+      body: JSON.stringify({{phone_number: phoneNumber}}),
+    }});
+    const result = await response.json().catch(() => ({{}}));
+    if (!response.ok) throw new Error(telnyxError(result, 'Purchase failed'));
+    if (!result.checkout_url) throw new Error('Stripe Checkout URL was not returned');
+    location.assign(result.checkout_url);
+  }} catch (error) {{
+    status.textContent = error.message;
+    button.textContent = originalText;
+    allButtons.forEach(item => item.disabled = false);
+  }}
+}}
+
 const LANG_PRESETS = {{
   hinglish:    {{ flag:'🇮🇳', label:'Hinglish',                sub:'Hindi + English mix',        color:'#ff6b1a' }},
   hindi:       {{ flag:'🇮🇳', label:'Hindi',                   sub:'Pure Hindi',                  color:'#ff8a4c' }},
@@ -1747,6 +2145,15 @@ function copyDemoLink() {{
 
 // ── Boot ────────────────────────────────────────────────────────────────────
 loadDashboard();
+const phoneCheckoutResult = new URLSearchParams(location.search).get('phone_checkout');
+if (phoneCheckoutResult) {{
+  const numberNav = [...document.querySelectorAll('.nav-item')].find(item => item.textContent.includes('Buy a Number'));
+  if (numberNav) goTo('numbers', numberNav);
+  const status = document.getElementById('number-search-status');
+  if (status) status.textContent = phoneCheckoutResult === 'success'
+    ? 'Payment received. Your number is being provisioned; refresh shortly to see the active order.'
+    : 'Stripe Checkout was cancelled. No subscription or number purchase was created.';
+}}
 </script>
 </body>
 </html>"""
