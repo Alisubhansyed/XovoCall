@@ -314,7 +314,7 @@ class OutboundAssistant(Agent):
         greeting = self._live_config.get(
             "first_line",
             self._first_line or (
-                "Namaste! This is Aryan from RapidX AI — we help businesses automate with AI. "
+                "Namaste! This is Aryan from XovoCall — we help businesses automate with AI. "
                 "Hmm, may I ask what kind of business you run?"
             )
         )

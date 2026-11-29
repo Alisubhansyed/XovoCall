@@ -1,4 +1,4 @@
-# LiveKit Outbound Calling Agent
+# XovoCall — AI Outbound Calling Agent
 
 This project provides a production-ready solution for making outbound AI phone calls using LiveKit and Vobiz SIP trunks. The AI agent can place calls, wait for an answer, and hold a natural conversation with the recipient.
 
