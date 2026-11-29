@@ -847,4 +847,6 @@ if __name__ == "__main__":
     cli.run_app(WorkerOptions(
         entrypoint_fnc=entrypoint,
         agent_name="outbound-caller",
+        host=os.getenv("AGENT_HTTP_HOST", ""),
+        port=int(os.getenv("AGENT_HTTP_PORT", "8081")),
     ))
