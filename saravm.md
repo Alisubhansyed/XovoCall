@@ -1,5 +1,5 @@
 # 🎙️ Sarvam AI Voice Agent — Complete Implementation Guide
-### Stack: Sarvam AI · LiveKit · OpenAI · Vobiz Telephony
+### Stack: Sarvam AI · LiveKit · OpenAI · Telnyx Telephony
 
 ---
 
@@ -11,7 +11,7 @@
 | LLM | OpenAI `gpt-4o` | Conversation intelligence |
 | TTS | Sarvam `bulbul:v3` | Natural Indian-accent voice output |
 | Transport | LiveKit | WebRTC real-time audio |
-| Telephony | Vobiz SIP | Inbound phone call routing |
+| Telephony | Telnyx SIP | Inbound and outbound phone routing |
 
 ---
 
@@ -38,8 +38,8 @@ You need four sets of credentials before writing any code.
 1. Go to [platform.openai.com/api-keys](https://platform.openai.com/api-keys)
 2. Create a new secret key → `sk-proj-xxxxxxxxxxxxxxxx`
 
-### 1.4 Vobiz
-1. Go to [vobiz.ai](https://vobiz.ai) and create an account
+### 1.4 Telnyx
+1. Go to [telnyx.com](https://telnyx.com) and create a paid account
 2. Add balance for inbound calls
 3. Create a SIP trunk (Part 3 covers this in detail)
 4. Purchase a DID phone number
@@ -189,53 +189,47 @@ if __name__ == "__main__":
 
 ---
 
-## Part 4: Vobiz SIP Trunk Setup
+## Part 4: Telnyx SIP Trunk Setup
 
-### 4.1 Create a SIP Trunk via Vobiz API
+### 4.1 Create a Telnyx FQDN SIP Connection
 
 ```bash
-curl -X POST https://api.vobiz.ai/api/v1/account/{YOUR_ACCOUNT_ID}/trunks \
-  -H "Authorization: Bearer YOUR_VOBIZ_API_KEY" \
+curl -X POST https://api.telnyx.com/v2/fqdn_connections \
+  -H "Authorization: Bearer YOUR_TELNYX_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "name": "Sarvam-LiveKit-Agent-Trunk",
-    "auth_type": "credentials"
+    "active": true,
+    "connection_name": "Sarvam-LiveKit-Agent-Trunk",
+    "user_name": "YOUR_TELNYX_USERNAME",
+    "password": "YOUR_TELNYX_PASSWORD",
+    "transport_protocol": "TCP"
   }'
 ```
 
-**Save from the response:**
-- `sip_domain` → e.g. `5f3a607b.sip.vobiz.ai`
-- `username`
-- `password`
+Save the connection `id`, username, and password. Configure an outbound voice
+profile on this connection when you need outbound calls.
 
-### 4.2 Purchase a Phone Number
+### 4.2 Purchase and Assign a Phone Number
 
 ```bash
-curl -X POST https://api.vobiz.ai/api/v1/account/{ACCOUNT_ID}/numbers \
-  -H "Authorization: Bearer YOUR_VOBIZ_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "country": "IN",
-    "type": "local"
-  }'
+Purchase a number in **Telnyx Mission Control → Numbers**, then associate it
+with the FQDN connection created above. Configure both origination and
+destination number formats as `+E.164`.
 ```
 
-### 4.3 Point Vobiz Inbound Traffic → LiveKit
-
-> ⚠️ **Critical:** Remove the `sip:` prefix from the LiveKit SIP URI.
+### 4.3 Point Telnyx Inbound Traffic to LiveKit
 
 ```bash
-curl -X PATCH https://api.vobiz.ai/api/v1/account/{ACCOUNT_ID}/trunks/{TRUNK_ID} \
-  -H "Authorization: Bearer YOUR_VOBIZ_API_KEY" \
+curl -X POST https://api.telnyx.com/v2/fqdns \
+  -H "Authorization: Bearer YOUR_TELNYX_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "inbound_destination": "my-project-id.sip.livekit.cloud:5060"
+    "connection_id": "YOUR_TELNYX_CONNECTION_ID",
+    "fqdn": "my-project-id.sip.livekit.cloud",
+    "port": 5060,
+    "dns_record_type": "a"
   }'
 ```
-
-| LiveKit Shows | What You Enter in Vobiz |
-|---|---|
-| `sip:my-project.sip.livekit.cloud:5060` | `my-project.sip.livekit.cloud:5060` |
 
 ---
 
@@ -246,8 +240,8 @@ curl -X PATCH https://api.vobiz.ai/api/v1/account/{ACCOUNT_ID}/trunks/{TRUNK_ID}
 1. Go to **LiveKit Cloud Dashboard → Telephony → Trunks**
 2. Click **Create new trunk → Inbound**
 3. Fill in:
-   - **Phone Numbers:** Your Vobiz DID number (e.g. `+918071XXXXXX`)
-   - **Allowed Addresses:** `0.0.0.0/0` *(restrict to Vobiz IPs in production)*
+   - **Phone Numbers:** Your Telnyx DID number in E.164 format
+   - **Allowed Addresses:** Telnyx's published SIP signaling CIDRs
 4. Click **Create** and save the **Trunk ID**
 
 ### 5.2 Create Dispatch Rule (Dashboard)
@@ -279,18 +273,22 @@ async def setup_outbound_trunk():
         api_secret="YOUR_LIVEKIT_API_SECRET",
     )
 
-    trunk = await lk.sip.create_sip_outbound_trunk(
+    trunk = await lk.sip.create_outbound_trunk(
         livekit_api.CreateSIPOutboundTrunkRequest(
             trunk=livekit_api.SIPOutboundTrunkInfo(
-                name="Vobiz Outbound Trunk",
-                address="5f3a607b.sip.vobiz.ai",       # Your Vobiz sip_domain
-                auth_username="YOUR_VOBIZ_USERNAME",
-                auth_password="YOUR_VOBIZ_PASSWORD",
-                numbers=["+918071XXXXXX"],               # Your Vobiz DID number
+                name="Telnyx Outbound Trunk",
+                address="sip.telnyx.com",
+                auth_username="YOUR_TELNYX_USERNAME",
+                auth_password="YOUR_TELNYX_PASSWORD",
+                numbers=["+15551234567"],
+                headers_to_attributes={
+                    "X-Telnyx-Username": "YOUR_TELNYX_USERNAME"
+                },
             )
         )
     )
     print(f"Trunk created: {trunk.sip_trunk_id}")
+    await lk.aclose()
 
 asyncio.run(setup_outbound_trunk())
 ```
@@ -319,8 +317,8 @@ python agent.py console
 ### 6.3 Test a Real Inbound Call
 
 1. Ensure `agent.py dev` is running
-2. Call your Vobiz DID phone number from any phone
-3. The call routes: `Phone → Vobiz SIP → LiveKit → Your Agent`
+2. Call your Telnyx DID phone number from any phone
+3. The call routes: `Phone → Telnyx SIP → LiveKit → Your Agent`
 4. You should hear the greeting from Sarvam's `anand` voice
 
 ---
@@ -373,8 +371,8 @@ tts=sarvam.TTS(
 | Problem | Cause | Fix |
 |---|---|---|
 | Agent doesn't answer inbound call | Dispatch rule misconfigured | Verify agent name matches exactly (`voice-assistant`) |
-| Call disconnects immediately | `sip:` prefix not removed | Remove `sip:` from Vobiz `inbound_destination` |
-| `401 Unauthorized` | Credentials mismatch | Re-check Vobiz `username`/`password` in LiveKit trunk |
+| Call disconnects immediately | FQDN or number assignment mismatch | Verify the LiveKit SIP FQDN and Telnyx number association |
+| `401 Unauthorized` | Credentials mismatch | Re-check Telnyx username/password and `X-Telnyx-Username` mapping |
 | Poor transcription quality | Wrong language code | Use `language="unknown"` for auto-detection |
 | Agent interrupts caller mid-sentence | VAD conflict | Ensure NO `vad=` param in `AgentSession()` |
 | High latency | Endpointing delay not set | Add `min_endpointing_delay=0.07` to `AgentSession` |
@@ -384,9 +382,9 @@ tts=sarvam.TTS(
 ## Part 9: Production Checklist
 
 - [ ] `.env` file is in `.gitignore`
-- [ ] Restrict `allowed_addresses` in LiveKit inbound trunk to Vobiz IP ranges
+- [ ] Restrict `allowed_addresses` in LiveKit inbound trunk to Telnyx SIP IP ranges
 - [ ] Set `language=` explicitly (not `"unknown"`) if you know the caller's language
-- [ ] Monitor Vobiz account balance
+- [ ] Monitor Telnyx account balance
 - [ ] Add error handling / reconnection logic in `entrypoint()`
 - [ ] Deploy `agent.py` to a cloud server (Railway, Fly.io, or a VPS) so it runs 24/7
 - [ ] Use `python agent.py start` (not `dev`) in production
@@ -398,7 +396,7 @@ tts=sarvam.TTS(
 ```
 Caller dials DID number
         ↓
-   Vobiz SIP Trunk
+   Telnyx SIP Trunk
         ↓
 LiveKit SIP Gateway  ←── Dispatch Rule auto-spawns agent
         ↓
@@ -416,4 +414,4 @@ LiveKit SIP Gateway  ←── Dispatch Rule auto-spawns agent
 
 ---
 
-*Sarvam AI docs: [docs.sarvam.ai](https://docs.sarvam.ai) | Vobiz docs: [docs.vobiz.ai](https://docs.vobiz.ai) | LiveKit docs: [docs.livekit.io/agents](https://docs.livekit.io/agents)*
+*Sarvam AI docs: [docs.sarvam.ai](https://docs.sarvam.ai) | Telnyx docs: [developers.telnyx.com](https://developers.telnyx.com/docs/voice/sip-trunking/livekit-configuration-guide) | LiveKit docs: [docs.livekit.io/agents](https://docs.livekit.io/agents)*

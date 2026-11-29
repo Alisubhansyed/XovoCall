@@ -5,7 +5,7 @@ This guide explains how to deploy your AI voice agent (`agent.py`) onto a **Cool
 ## Prerequisites
 1. A running **Coolify** instance (either self-hosted or Cloud).
 2. A GitHub/GitLab repository containing this project code.
-3. All your API keys ready (LiveKit, Sarvam, Telegram, Cal.com, OpenAI, Vobiz).
+3. All your API keys ready (LiveKit, Sarvam, Cal.com, OpenAI, Telnyx).
 
 ---
 
@@ -46,12 +46,10 @@ Before deploying, you must inject your credentials!
     - `SIP_TRUNK_ID`
     - `CAL_API_KEY`
     - `CAL_EVENT_TYPE_ID`
-    - `TELEGRAM_BOT_TOKEN`
-    - `TELEGRAM_CHAT_ID`
-    - `VOBIZ_SIP_DOMAIN`
-    - `VOBIZ_USERNAME`
-    - `VOBIZ_PASSWORD`
-    - `VOBIZ_OUTBOUND_NUMBER`
+    - `TELNYX_SIP_DOMAIN` (`sip.telnyx.com` by default)
+    - `TELNYX_USERNAME`
+    - `TELNYX_PASSWORD`
+    - `TELNYX_OUTBOUND_NUMBER`
 
 ---
 
@@ -97,7 +95,7 @@ To run both `agent.py` and `ui_server.py` at the same time on Coolify, we use a 
 ### Step 4: Add Environment Variables
 1. Go to the **Environment Variables** tab.
 2. Copy every key-value pair from your `.env` file and paste them into Coolify. 
-3. Required variables include: `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `OPENAI_API_KEY`, `SARVAM_API_KEY`, `SIP_TRUNK_ID`, `CAL_API_KEY`, `TELEGRAM_BOT_TOKEN`, etc.
+3. Required variables include: `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `OPENAI_API_KEY`, `SARVAM_API_KEY`, `SIP_TRUNK_ID`, `CAL_API_KEY`, etc.
 
 ### Step 5: Deploy
 1. Click the **Deploy** button.

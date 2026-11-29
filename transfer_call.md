@@ -1,76 +1,61 @@
 # SIP Call Transfer Guide
 
-This document outlines the steps to configure, run, and use the Cold Transfer (SIP REFER) functionality in the LiveKit Voice Agent.
+This project uses LiveKit SIP REFER for cold transfers through Telnyx.
 
-## 1. Prerequisites
-
-Ensure your `.env` file contains the following Vobiz SIP credentials and LiveKit configuration:
+## Environment
 
 ```env
-# LiveKit Configuration
-LIVEKIT_URL=...
+LIVEKIT_URL=wss://...
 LIVEKIT_API_KEY=...
 LIVEKIT_API_SECRET=...
 
-# Vobiz SIP Configuration
-VOBIZ_SIP_DOMAIN=your-sip-domain.sip.vobiz.ai
-VOBIZ_USERNAME=your_username
-VOBIZ_PASSWORD=your_password
-VOBIZ_OUTBOUND_NUMBER=+91XXXXXXXXXX
-OUTBOUND_TRUNK_ID=ST_XXXXXXXXXXXX
+TELNYX_SIP_DOMAIN=sip.telnyx.com
+TELNYX_USERNAME=your_telnyx_sip_username
+TELNYX_PASSWORD=your_telnyx_sip_password
+TELNYX_OUTBOUND_NUMBER=+15551234567
+SIP_TRUNK_ID=ST_XXXXXXXXXXXX
+DEFAULT_TRANSFER_NUMBER=+15557654321
 ```
 
-## 2. Configuration Setup
+Use E.164 numbers, including the leading `+` and country code.
 
-Before running the agent for the first time, you must ensure your LiveKit SIP Trunk is correctly configured with your Vobiz credentials. We have created a script to automate this.
+## Setup
 
-Run the setup script:
-```powershell
-python setup_trunk.py
-```
-*   **Success**: `✅ SIP Trunk updated successfully!`
-*   **Failure**: Check error message and verify `.env` values.
+In Telnyx, create an FQDN SIP connection, point it at the SIP endpoint shown in
+your LiveKit project, configure credential authentication, assign an outbound
+voice profile, and associate your Telnyx phone number with the connection.
 
-This fixes common "Auth retry attempts reached" (500) errors by syncing your username/password to the LiveKit cloud.
-
-## 3. Running the Agent
-
-Start the voice agent in development mode:
+Then create or update the LiveKit outbound trunk:
 
 ```powershell
-python agent.py dev
+uv run python setup_trunk.py
 ```
 
-The agent will connect to LiveKit and wait for a job.
+If the script creates a trunk, copy the printed `SIP_TRUNK_ID` into `.env` and
+`config.json`.
 
-## 4. Initiating a Call
+## Run and test
 
-In a **separate terminal**, trigger an outbound call to your phone:
+Start the worker:
 
 ```powershell
-python make_call.py --to +91XXXXXXXXXX
+uv run python agent.py dev
 ```
-*Replace `+91XXXXXXXXXX` with your actual phone number.*
 
-## 5. Performing a Transfer
+From another terminal, initiate an outbound call:
 
-Once you answer the call and are talking to the agent:
+```powershell
+uv run python make_call.py --to +15551234567
+```
 
-### Default Transfer
-Say: **"Transfer me."** or **"Transfer me to a live agent."**
-*   **Action**: Agent transfers you to the default configured number (`+91XXXXXXXXXX`).
-*   **Mechanism**: The agent sends a SIP REFER to `sip:+91XXXXXXXXXX@<your-sip-domain>`.
+Ask the agent to transfer you to a human. The agent sends a SIP REFER to
+`sip:<DEFAULT_TRANSFER_NUMBER>@sip.telnyx.com`.
 
-### Custom Transfer
-Say: **"Transfer me to +1 555 000 1234."**
-*   **Action**: Agent transfers you to the requested number.
-*   **Mechanism**: The agent constructs `sip:+15550001234@<your-sip-domain>` and initiates the transfer.
+## Troubleshooting
 
-## 6. Troubleshooting
-
-| Error | Cause | Solution |
-| :--- | :--- | :--- |
-| **Status 500 (Max Auth Retry)** | Incorrect SIP credentials on Trunk. | Run `python setup_trunk.py` again to update credentials. |
-| **Status 408 (Timeout)** | Invalid SIP URI or blocked by provider. | Ensure `VOBIZ_SIP_DOMAIN` is set in `.env`. Verify "Call Transfer (SIP REFER)" is enabled in your SIP provider's dashboard. |
-| **Status 400 (Invalid argument)** | Destination is not a URI. | The code now automatically adds `sip:` and `@domain`. Update code if using an old version. |
-| **Disconnects but no ring** | Successful transfer, but destination failed. | The transfer *left* the agent successfully. Check the destination phone number or SIP provider logs for routing issues. |
+| Error | Check |
+|---|---|
+| 401/407 authentication failure | Confirm `TELNYX_USERNAME` and `TELNYX_PASSWORD` match the FQDN connection credentials, then rerun `setup_trunk.py`. |
+| 408 timeout | Confirm `TELNYX_SIP_DOMAIN=sip.telnyx.com`, the destination is allowed by the outbound voice profile, and the number uses E.164 format. |
+| Transfer disconnects without ringing | Confirm external SIP transfers are enabled for the Telnyx connection and inspect Telnyx SIP Call Flow logs. |
+| Missing trunk | Add the `SIP_TRUNK_ID` printed by `setup_trunk.py` to `.env` and `config.json`. |

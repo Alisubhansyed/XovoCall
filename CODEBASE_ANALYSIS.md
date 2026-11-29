@@ -6,7 +6,7 @@ This document provides a comprehensive overview of the current codebase, its arc
 
 ## 🏗️ Core Architecture & Purpose
 
-This project implements a real-time, conversational AI voice assistant. It bridges traditional telephony (phone calls) with cutting-edge AI models using **LiveKit** as the real-time audio transport layer and **Vobiz** as the SIP trunk provider. 
+This project implements a real-time, conversational AI voice assistant. It bridges traditional telephony (phone calls) with cutting-edge AI models using **LiveKit** as the real-time audio transport layer and **Telnyx** as the SIP trunk provider.
 
 The system is designed to handle both **outbound** (system calls the user) and **inbound** (user calls the system) workflows.
 
@@ -26,16 +26,16 @@ The agent operates on a continuous loop of three core components:
     *   It contains the `OutboundAssistant` defining the AI's prompt and behavior.
     *   It contains tools (like `TransferFunctions`) that the AI can trigger mid-conversation to transfer calls to human agents.
 *   **`make_call.py`**: **The Trigger.** A utility script used to initiate outbound calls. It takes a phone number as an argument (`--to +91...`), generates a unique LiveKit room, and sends an `AgentDispatchRequest` to LiveKit, injecting the target phone number into the job's `metadata`.
-*   **`setup_trunk.py`**: **The Bridge Builder.** A setup script used to programmatically configure your LiveKit project to securely connect to your Vobiz SIP Trunk using the credentials stored in your `.env` file.
+*   **`setup_trunk.py`**: **The Bridge Builder.** A setup script used to programmatically configure your LiveKit project to securely connect to your Telnyx SIP trunk using the credentials stored in your `.env` file.
 
 ### Documentation & Protocols
 *   **`README.md`**: The standard setup guide, detailing prerequisites, environment variable configuration, and basic usage commands.
 *   **`SOP.md` (Standard Operating Protocol)**: A highly detailed, mandate-driven instruction manual for AI Agents (like myself). It mandates how we should architect solutions, use multiple "software skills" in tandem, review code, and structure debugging sessions to ensure high quality and security.
-*   **`saravm.md`**: Excellent specialized documentation for swapping out the default OpenAI/Deepgram pipeline for **Sarvam AI**, which provides highly optimized Speech-to-Text and Text-to-Speech models specifically tuned for Indian languages, accents, and code-mixed speech (e.g., Hinglish). It also details inbound SIP routing via Vobiz.
+*   **`saravm.md`**: Excellent specialized documentation for swapping out the default OpenAI/Deepgram pipeline for **Sarvam AI**, which provides highly optimized Speech-to-Text and Text-to-Speech models specifically tuned for Indian languages, accents, and code-mixed speech (e.g., Hinglish). It also details inbound SIP routing via Telnyx.
 *   **`mpconfig.md`**: Architectural documentation detailing a recent structural change to the booking flow. It explains moving the calendar booking logic from an active "during-call" tool (which causes awkward pauses) to a "post-call" shutdown hook that executes silently after the user hangs up.
 
 ### Environment & Setup
-*   **`.env`**: Contains all vital, secret API keys (LiveKit, OpenAI, Deepgram, Vobiz, etc.).
+*   **`.env`**: Contains all vital, secret API keys (LiveKit, OpenAI, Deepgram, Telnyx, etc.).
 *   **`requirements.txt`**: Pins the exact Python package versions required to run the project stably, most notably `livekit-agents` and its associated plugins.
 
 ---
@@ -53,7 +53,7 @@ Currently, you are experiencing an issue where running `python3 make_call.py --t
     1.  `make_call.py` successfully dispatches the job.
     2.  `agent.py` receives the job and connects to the room.
     3.  However, the agent logs output: *"No valid JSON metadata found. This might be an inbound call."*
-    4.  Because it thinks it's an inbound call, it skips the crucial block of code (`api.sip.create_sip_participant(...)`) that actually dials out to your phone via the Vobiz trunk.
+    4.  Outbound metadata now triggers `api.sip.create_sip_participant(...)`, which dials through the configured LiveKit/Telnyx trunk before the agent session starts.
 *   **Our Next Steps:** 
     *   We added debug logging to `agent.py` to print *exactly* what raw metadata it receives from LiveKit.
     *   Once you trigger a test call, those logs will reveal if the metadata string is empty, malformed, or if LiveKit has changed the property name (e.g., from `ctx.job.metadata` to something else). 
